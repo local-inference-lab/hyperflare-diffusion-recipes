@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hyperflare-diffusion-recipes"
+version = "0.1.0"
+description = "Diffusers-based diffusion model recipes and components for Flare/Helios"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "ignition[prepare]",
+    "diffusers>=0.35,<1",
+]
+
+[project.scripts]
+ignition-diffusion = "hyperflare_diffusion_recipes.cli:main"
+
+[project.optional-dependencies]
+test = ["pytest>=9,<10"]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv]
+override-dependencies = [
+    "nvidia-cublas>=13.6.1.10; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
+ignition = { path = "../flare-diffusion", editable = true }
+flare-heliopause = { path = "../flare-diffusion/heliopause" }
+flashinfer-python = { git = "https://github.com/local-inference-lab/flashinfer.git", rev = "de3a55e7a78a99c1a0b4d33f4242d22e884fbcca" }
+
+[tool.setuptools.packages.find]
+include = ["hyperflare_diffusion_recipes*"]
+
+[tool.pytest.ini_options]
+addopts = "--import-mode=importlib"
+pythonpath = ["."]
