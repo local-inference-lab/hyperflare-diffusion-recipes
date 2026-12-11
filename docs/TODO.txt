@@ -1,0 +1,14 @@
+# Hyperflare Diffusion Recipes TODO
+
+[ ] Implement multi-rank tensor-parallel graph capture for `minimax-h3-image`
+    (`MiniMaxAI/MiniMax-H3-Image`, currently declaring `ranks={2, 4, 8}` with
+    single-rank modules in `hyperflare_diffusion_recipes/recipes/minimax_h3_image/`).
+    Close when multi-rank TP export and native `flare run` serving pass end to
+    end on Blackwell hardware.
+
+[ ] Support multi-image reference editing (up to 3 input images) in
+    `qwen-image-edit-2509` (`Qwen/Qwen-Image-Edit-2509`), raising
+    `VISION_MAX_IMAGES` from `1` and expanding the `DIFFUSION_ENCODE`
+    reference-latent slot and temporal RoPE indexing to match
+    `QwenImageEditPlusPipeline`. Close when multi-image `/v1/images/edits`
+    requests match Diffusers reference parity and pass native serving tests.
