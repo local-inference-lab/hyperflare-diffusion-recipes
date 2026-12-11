@@ -560,7 +560,7 @@ def test_e2e_export_inspect_and_serve_images(variant: str, tmp_path: Path):
         assert flare_meta["resolutions"] == meta["resolutions"]
         assert flare_meta["default_resolution"] == meta["resolutions"][0]
         assert flare_meta["steps"]["default"] == steps
-        assert flare_meta["negative_prompt"] is False
+        assert "negative_prompt" not in flare_meta
         assert "core_parameters" in flare_meta
 
         # Non-streaming PNG: bit-exact RGB comparison against eager PyTorch reference.
