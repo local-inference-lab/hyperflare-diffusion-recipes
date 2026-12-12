@@ -427,6 +427,7 @@ class _QwenEditExecutionBuffers:
             self.vision_inputs.vision_feature_offset,
             self.vision_state.generation,
             self.vision_state.count,
+            self.vision_state.image_count,
             self.vision_state.vit_features,
             self.vision_state.vit_grid,
             self.vision_state.vae_latents,
@@ -530,22 +531,32 @@ class _QwenEditEncodeForward(nn.Module):
 
         has_ref_image = (has_vision_slot & vision_valid & (cond_live & (raw_vis >= 0)).any()).reshape(1)
         safe_fslot = fslot.clamp(0, vs.feature_slots - 1)
+        num_ref_images = torch.where(
+            has_ref_image,
+            vs.image_count.index_select(0, safe_fslot).clamp(0, vs.max_images),
+            torch.zeros((1,), dtype=torch.int32, device=raw_ids.device),
+        )
+        img_active = torch.arange(vs.max_images, dtype=torch.int32, device=raw_ids.device) < num_ref_images[0]
+
         vit_features = vs.vit_features.index_select(0, safe_fslot).squeeze(0)
         vit_grid = vs.vit_grid.index_select(0, safe_fslot).squeeze(0)
+        raw_feat_per_img = vs.raw_features.index_select(0, safe_fslot).squeeze(0)
         ref_latents = vs.vae_latents.index_select(0, safe_fslot)
         ref_grid = vs.vae_grid.index_select(0, safe_fslot)
 
-        ref_latents = torch.where(has_ref_image.view(1, 1, 1), ref_latents, 0).contiguous()
-        ref_grid = torch.where(has_ref_image.view(1, 1), ref_grid, 0).to(torch.int32).contiguous()
+        ref_latents = torch.where(img_active.view(1, vs.max_images, 1, 1), ref_latents, 0).contiguous()
+        ref_grid = torch.where(img_active.view(1, vs.max_images, 1), ref_grid, 0).to(torch.int32).contiguous()
+        raw_feat_per_img = torch.where(img_active, raw_feat_per_img, 0).to(torch.int32)
 
         safe_vis = torch.where(has_ref_image, raw_vis, -1)
         cond_emb, cond_eff, uncond_emb, uncond_eff = self.encoder(
             raw_ids,
             raw_len,
             safe_vis,
-            has_ref_image,
+            num_ref_images,
             vit_features,
             vit_grid,
+            raw_features=raw_feat_per_img,
         )
 
         seed = b.sampling_seed[:1].reshape(1, 1).to(torch.int64)
@@ -560,7 +571,7 @@ class _QwenEditEncodeForward(nn.Module):
         arena.scatter_region("ref_latents", ref_latents, state_rows, write_active, allow_zero=False)
         arena.scatter_region("ref_grid", ref_grid, state_rows, write_active, allow_zero=False)
         arena.scatter_region(
-            "has_ref_image", has_ref_image.to(torch.int32).reshape(1, 1), state_rows, write_active, allow_zero=False
+            "has_ref_image", num_ref_images.to(torch.int32).reshape(1, 1), state_rows, write_active, allow_zero=False
         )
         arena.scatter_region("step_index", zero_step, state_rows, write_active, allow_zero=False)
         arena.scatter_region("seed", seed, state_rows, write_active, allow_zero=False)
@@ -601,6 +612,7 @@ class _QwenEditDenoiseForward(nn.Module):
         self.patch_dim = int(patch_dim)
         self.prompt_shape = buffers.arena.layout.region("prompt_embeds").shape
         self.ref_shape = buffers.arena.layout.region("ref_latents").shape
+        self.ref_grid_shape = buffers.arena.layout.region("ref_grid").shape
         self.prompt_dtype = prompt_dtype
 
         device = buffers.frame_index.device
@@ -621,7 +633,7 @@ class _QwenEditDenoiseForward(nn.Module):
         cond_len = torch.empty((1, 1), dtype=torch.int32, device=device)
         uncond_len = torch.empty((1, 1), dtype=torch.int32, device=device)
         ref_latents = torch.empty((1, *self.ref_shape), dtype=self.prompt_dtype, device=device)
-        ref_grid = torch.empty((1, 2), dtype=torch.int32, device=device)
+        ref_grid = torch.empty((1, *self.ref_grid_shape), dtype=torch.int32, device=device)
         has_ref = torch.empty((1, 1), dtype=torch.int32, device=device)
         stored_latents = torch.empty((1, self.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
 
@@ -861,8 +873,8 @@ def prepare_from_modules(
         extra_regions=(
             ("uncond_prompt_embeds", prompt_shape, config.dtype),
             ("uncond_text_length", (1,), torch.int32),
-            ("ref_latents", (max_ref_tokens, patch_dim), config.dtype),
-            ("ref_grid", (2,), torch.int32),
+            ("ref_latents", (max_images, max_ref_tokens, patch_dim), config.dtype),
+            ("ref_grid", (max_images, 2), torch.int32),
             ("has_ref_image", (1,), torch.int32),
         ),
     )
@@ -883,6 +895,7 @@ def prepare_from_modules(
         request_slots=slots,
         device=torch_device,
         dtype=config.dtype,
+        max_images=max_images,
         max_vit_tokens=max_vit_tokens,
         text_embed_dim=text_embed_dim,
         max_ref_tokens=max_ref_tokens,
@@ -941,6 +954,7 @@ def prepare_from_modules(
         drop_idx=drop_idx,
         encoder_seq_len=encoder_seq_len,
         max_vit_tokens=max_vit_tokens,
+        max_images=max_images,
         image_token_id=image_token_id,
         vision_end_token_id=vision_end_id,
         empty_t2i_token_ids=empty_t2i_ids,
@@ -953,6 +967,7 @@ def prepare_from_modules(
             resolutions=tuple((r.width, r.height) for r in group),
             max_prompt_tokens=stored_prompt_tokens,
             max_ref_tokens=max_ref_tokens,
+            max_images=max_images,
             base_image_seq_len=base_image_seq_len,
             max_image_seq_len=max_image_seq_len,
             base_shift=base_shift,
@@ -980,6 +995,7 @@ def prepare_from_modules(
             frame_index=buffers.frame_index,
             submission_sequence=buffers.submission_sequence,
             slots=slots,
+            max_features_per_request=features_per_request,
         )
         signatures[name] = GraphSignature(
             kind="vision",

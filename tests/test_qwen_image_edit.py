@@ -36,6 +36,7 @@ from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLCo
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 
 from hyperflare_diffusion_recipes.components.preparation import (
+    COMPLETION_RECORD_FIELDS,
     STATUS_ERROR,
     STATUS_FINISHED,
     STATUS_RUNNING,
@@ -84,7 +85,7 @@ def _build_synthetic_processor_dir(root: Path) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     vocab: dict[str, int] = {"<unk>": 0, "<|endoftext|>": 1}
     words = [
-        "system", "user", "assistant", "\n", "Picture", "1", ":", " ",
+        "system", "user", "assistant", "\n", "Picture", "1", "2", "3", ":", " ",
         "Describe", "key", "features", "edit", "blue", "bird", "sky", "make", "red",
         "the", "of", "input", "image", "a", "new",
     ]
@@ -287,8 +288,8 @@ def test_recipe_registration_parameters_and_chat_template():
 
     ctx = ParameterContext(world_size=1)
     RECIPE.parameters.validate(ctx)
-    assert RECIPE.max_images == 1
-    assert RECIPE.image_bytes == 32 << 20
+    assert RECIPE.max_images == 3
+    assert RECIPE.image_bytes == 64 << 20
     with pytest.raises(UsageError):
         QwenImageEditParameters(prompt_encoder="PROMPT_RAW_TEXT").validate(ctx)
     with pytest.raises(UsageError):
@@ -1073,3 +1074,263 @@ def test_synthetic_export_and_native_flare_serve(tmp_path: Path):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5.0)
+
+
+def test_qwen_edit_vision_state_multi_image_sequential_uploads():
+    """Verify PreparedQwenEditVisionGeneration handles 1, 2, and 3 sequential images and rejects overflow."""
+    from hyperflare_diffusion_recipes.recipes.qwen_image_edit.model import (
+        PreparedQwenEditVisionGeneration,
+        QwenEditVisionInputs,
+        QwenEditVisionState,
+    )
+
+    class _StubVisionEncoder(torch.nn.Module):
+        def __init__(self, patch_capacity: int = 16) -> None:
+            super().__init__()
+            self.patch_capacity = patch_capacity
+            self.call_count = 0
+
+        def forward(self, pixels, positions, count):
+            del pixels, positions, count
+            self.call_count += 1
+            val = float(self.call_count)
+            vit_f = torch.full((8, 16), val, dtype=torch.bfloat16)
+            vit_g = torch.tensor([2, 2 + self.call_count], dtype=torch.int32)
+            vae_l = torch.full((16, 64), val, dtype=torch.bfloat16)
+            vae_g = torch.tensor([2, 2 + self.call_count], dtype=torch.int32)
+            return vit_f, vit_g, vae_l, vae_g
+
+    state = QwenEditVisionState.allocate(
+        feature_slots=2,
+        request_slots=2,
+        device="cpu",
+        dtype=torch.bfloat16,
+        max_images=3,
+        max_vit_tokens=8,
+        text_embed_dim=16,
+        max_ref_tokens=16,
+        packed_latent_dim=64,
+    )
+    inputs = QwenEditVisionInputs.allocate("cpu", max_patches=16)
+    completion = torch.zeros((2, 2, COMPLETION_RECORD_FIELDS), dtype=torch.int64)
+    frame_index = torch.tensor([0], dtype=torch.int32)
+    sub_seq = torch.tensor([1], dtype=torch.int64)
+    enc = _StubVisionEncoder(patch_capacity=16)
+    gen_stage = PreparedQwenEditVisionGeneration(
+        enc,
+        inputs,
+        state,
+        completion_records=completion,
+        frame_index=frame_index,
+        submission_sequence=sub_seq,
+        slots=2,
+        max_features_per_request=12,
+    )
+
+    def _upload(slot: int, gen_id: int, fslot: int, n_patches: int, offset: int) -> int:
+        inputs.vision_slot.fill_(slot)
+        inputs.vision_generation.fill_(gen_id)
+        inputs.vision_num_patches.fill_(n_patches)
+        inputs.vision_feature_offset.fill_(offset)
+        inputs.vision_cu_seqlens[0] = 0
+        inputs.vision_cu_seqlens[1] = n_patches
+        inputs.vision_pixel_values.zero_()
+        inputs.vision_interpolation_indices.zero_()
+        inputs.vision_interpolation_weights.fill_(0.25)
+        inputs.vision_position_ids.zero_()
+        state.feature_slot.fill_(fslot)
+        gen_stage()
+        return int(completion[0, slot, 5].item())
+
+    assert _upload(0, 10, 0, 8, 0) == STATUS_RUNNING
+    assert int(state.image_count[0].item()) == 1 and int(state.count[0].item()) == 2
+    assert _upload(0, 10, 0, 12, 2) == STATUS_RUNNING
+    assert int(state.image_count[0].item()) == 2 and int(state.count[0].item()) == 5
+    assert _upload(0, 10, 0, 16, 5) == STATUS_RUNNING
+    assert int(state.image_count[0].item()) == 3 and int(state.count[0].item()) == 9
+    assert state.raw_features[0].tolist() == [2, 3, 4]
+    assert float(state.vae_latents[0, 0, 0, 0].item()) == 1.0
+    assert float(state.vae_latents[0, 1, 0, 0].item()) == 2.0
+    assert float(state.vae_latents[0, 2, 0, 0].item()) == 3.0
+
+    # 4th image in same epoch must fail closed with STATUS_ERROR and leave state intact.
+    assert _upload(0, 10, 0, 8, 9) == STATUS_ERROR
+    assert int(state.image_count[0].item()) == 3 and int(state.count[0].item()) == 9
+
+    # New request starting at offset=0 resets image_count to 1 and clears stale slots 1..2.
+    assert _upload(0, 11, 0, 8, 0) == STATUS_RUNNING
+    assert int(state.image_count[0].item()) == 1 and int(state.count[0].item()) == 2
+    assert state.raw_features[0].tolist() == [2, 0, 0]
+    assert state.vae_grid[0, 1].tolist() == [0, 0]
+    assert state.vae_grid[0, 2].tolist() == [0, 0]
+
+
+def test_qwen_edit_text_encoder_multi_image_compaction_and_mrope():
+    """Verify QwenEditTextEncoder 2-image and 3-image compaction, 3-D mRoPE, and uncond derivation."""
+    cfg = Qwen2_5_VLConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        rope_scaling={"type": "default", "mrope_section": [2, 3, 3]},
+        vision_config={
+            "depth": 1,
+            "hidden_size": 32,
+            "out_hidden_size": 64,
+            "intermediate_size": 64,
+            "num_heads": 4,
+            "spatial_merge_size": 2,
+            "patch_size": 14,
+            "window_size": 28,
+            "fullatt_block_indexes": [0],
+        },
+    )
+    vl = Qwen2_5_VLForConditionalGeneration(cfg).eval()
+    encoder = QwenEditTextEncoder(
+        vl,
+        drop_idx=4,
+        encoder_seq_len=64,
+        max_vit_tokens=8,
+        max_images=3,
+        image_token_id=_SYNTH_IMAGE_TOKEN_ID,
+        vision_end_token_id=_SYNTH_VISION_END_ID,
+        empty_t2i_token_ids=(10, 11, 12, 13, 14),
+        empty_turn_tail_ids=(_SYNTH_IM_END_ID, 20),
+    ).eval()
+
+    raw_ids = torch.zeros((48,), dtype=torch.long)
+    raw_vis = torch.full((48,), -1, dtype=torch.int32)
+    raw_ids[0:5] = torch.tensor([10, 11, 12, 13, _SYNTH_VISION_START_ID])
+    raw_ids[5:11] = _SYNTH_IMAGE_TOKEN_ID
+    raw_vis[5:11] = torch.arange(0, 6, dtype=torch.int32)
+    raw_ids[11:14] = torch.tensor([_SYNTH_VISION_END_ID, 30, _SYNTH_VISION_START_ID])
+    raw_ids[14:19] = _SYNTH_IMAGE_TOKEN_ID
+    raw_vis[14:19] = torch.arange(6, 11, dtype=torch.int32)
+    raw_ids[19:22] = torch.tensor([_SYNTH_VISION_END_ID, 31, _SYNTH_VISION_START_ID])
+    raw_ids[22:26] = _SYNTH_IMAGE_TOKEN_ID
+    raw_vis[22:26] = torch.arange(11, 15, dtype=torch.int32)
+    raw_ids[26:30] = torch.tensor([_SYNTH_VISION_END_ID, 40, _SYNTH_IM_END_ID, 20])
+
+    vit_grids = torch.tensor([[2, 2], [2, 3], [1, 3]], dtype=torch.int32)
+    raw_features = torch.tensor([6, 5, 4], dtype=torch.int32)
+
+    (
+        cond_ids,
+        cond_len,
+        cond_pos,
+        cond_vidx,
+        uncond_ids,
+        uncond_len,
+        uncond_pos,
+        uncond_vidx,
+    ) = encoder.compact_and_build_cond_uncond(
+        raw_ids,
+        torch.tensor([30], dtype=torch.int32),
+        raw_vis,
+        torch.tensor([3], dtype=torch.int32),
+        vit_grids,
+        raw_features=raw_features,
+    )
+    assert int(cond_len.item()) == 28
+    assert cond_vidx[5:9].tolist() == [0, 1, 2, 3]
+    assert cond_vidx[12:18].tolist() == [8, 9, 10, 11, 12, 13]
+    assert cond_vidx[21:24].tolist() == [16, 17, 18]
+    assert cond_pos[:, 12].tolist() == [10, 10, 10]
+    assert cond_pos[:, 17].tolist() == [10, 11, 12]
+    assert cond_pos[:, 24].tolist() == [19, 19, 19]
+    assert int(uncond_len.item()) == 27
+    assert torch.equal(uncond_ids[:24], cond_ids[:24])
+    assert int(uncond_ids[24].item()) == _SYNTH_VISION_END_ID
+    assert uncond_vidx[21:24].tolist() == [16, 17, 18]
+    assert uncond_pos[:, 24].tolist() == [19, 19, 19]
+
+    vit_features = torch.randn((3, 8, 64), dtype=torch.float32)
+    cond_emb, cond_eff, uncond_emb, uncond_eff = encoder(
+        raw_ids,
+        torch.tensor([30], dtype=torch.int32),
+        raw_vis,
+        torch.tensor([3], dtype=torch.int32),
+        vit_features,
+        vit_grids,
+        raw_features=raw_features,
+    )
+    assert cond_emb.shape == (1, 60, 64) and int(cond_eff.item()) == 24
+    assert uncond_emb.shape == (1, 60, 64) and int(uncond_eff.item()) == 23
+
+
+def test_qwen_edit_denoiser_multi_image_rope_and_parity():
+    """Verify QwenEditDenoiser matches upstream QwenImageTransformer2DModel for 0, 1, 2, and 3 reference images."""
+    torch.manual_seed(77)
+    dit = QwenImageTransformer2DModel(
+        patch_size=2,
+        in_channels=64,
+        out_channels=16,
+        num_layers=1,
+        attention_head_dim=16,
+        num_attention_heads=4,
+        joint_attention_dim=64,
+        axes_dims_rope=(4, 6, 6),
+    ).eval()
+    denoiser = QwenEditDenoiser(
+        dit,
+        resolutions=((64, 64),),
+        max_prompt_tokens=16,
+        max_ref_tokens=32,
+        max_images=3,
+    ).eval()
+
+    latents = torch.randn((1, 16, 64), dtype=torch.float32)
+    cond_emb = torch.randn((1, 16, 64), dtype=torch.float32)
+    cond_len = torch.tensor([9], dtype=torch.int32)
+    step_idx = torch.tensor([0], dtype=torch.int32)
+    total_steps = torch.tensor([4], dtype=torch.int32)
+    width = torch.tensor([64], dtype=torch.int32)
+    height = torch.tensor([64], dtype=torch.int32)
+    cfg_one = torch.tensor([1.0], dtype=torch.float32)
+
+    all_grids = [(4, 4), (3, 4), (4, 5)]
+    for num_refs in (0, 1, 2, 3):
+        ref_latents = torch.zeros((1, 3, 32, 64), dtype=torch.float32)
+        ref_grids = torch.zeros((3, 2), dtype=torch.int32)
+        active_refs = []
+        img_shapes = [(1, 4, 4)]
+        for idx in range(num_refs):
+            gh, gw = all_grids[idx]
+            n_tok = gh * gw
+            toks = torch.randn((1, n_tok, 64), dtype=torch.float32)
+            ref_latents[:, idx, :n_tok] = toks
+            ref_grids[idx, 0] = gh
+            ref_grids[idx, 1] = gw
+            active_refs.append(toks)
+            img_shapes.append((1, gh, gw))
+
+        sigma_curr, sigma_next = denoiser._compute_sigmas(step_idx, total_steps)
+        actual_next = denoiser(
+            latents,
+            ref_latents,
+            ref_grids,
+            torch.tensor([num_refs], dtype=torch.int32),
+            cond_emb,
+            cond_len,
+            cond_emb,
+            cond_len,
+            step_idx,
+            total_steps,
+            width,
+            height,
+            cfg_one,
+        )
+
+        upstream_in = torch.cat([latents, *active_refs], dim=1)
+        upstream_out = dit(
+            hidden_states=upstream_in,
+            encoder_hidden_states=cond_emb[:, :9],
+            encoder_hidden_states_mask=torch.ones((1, 9), dtype=torch.bool),
+            timestep=sigma_curr.reshape(1),
+            img_shapes=[img_shapes],
+            return_dict=False,
+        )[0][:, :16]
+        expected_next = latents + (sigma_next - sigma_curr).reshape(1, 1, 1) * upstream_out
+        torch.testing.assert_close(actual_next, expected_next, atol=1e-4, rtol=1e-4)

@@ -41,24 +41,26 @@ LATENT_CHANNELS = 16
 PACKED_LATENT_DIM = LATENT_CHANNELS * PATCH_SIZE * PATCH_SIZE  # 64.
 TEXT_EMBED_DIM = 3584
 
-# Input token budget received from Helios (`ImageSettings::Qwen` at max_pixels = 1024*1024
-# emits at most 1,024 `<|image_pad|>` tokens plus system/prompt overhead).
-INPUT_TEXT_BUCKETS: tuple[int, ...] = (128, 512, 1536)
-MAX_INPUT_TOKENS = 1536
-
-# Compacted Qwen2.5-VL encoder sequence capacity after replacing full-res `<|image_pad|>` spans
-# with exact 384x384-area ViT spans (<= 198 tokens), and stored conditioning length after
-# dropping the 64-token system prefix.
-ENCODER_SEQ_LEN = 640
-PROMPT_DROP_IDX = 64
-STORED_PROMPT_TOKENS = ENCODER_SEQ_LEN - PROMPT_DROP_IDX  # 576.
-
 # Vision graph geometry for Helios's native `qwen` image processor (`16x16` patches,
 # `2x2` spatial merge, symmetric `[-1, 1]` normalization matching Wan/QwenImage VAE range).
+# Supports up to 3 reference input images matching QwenImageEditPlusPipeline.
 VISION_PATCH_CAPACITIES: tuple[int, ...] = (1024, 2560, 4096)
-VISION_FEATURES_PER_REQUEST = 1024
+VISION_MAX_IMAGES = 3
+VISION_FEATURES_PER_IMAGE = 1024
+VISION_FEATURES_PER_REQUEST = VISION_MAX_IMAGES * VISION_FEATURES_PER_IMAGE  # 3,072.
 VISION_PATCHES_PER_FEATURE = 4
-VISION_MAX_IMAGES = 1
+
+# Input token budget received from Helios (`ImageSettings::Qwen` at max_pixels = 1024*1024
+# emits at most 1,024 `<|image_pad|>` tokens per image; 3 images + system/prompt <= 3,584).
+INPUT_TEXT_BUCKETS: tuple[int, ...] = (128, 512, 1536, 3584)
+MAX_INPUT_TOKENS = 3584
+
+# Compacted Qwen2.5-VL encoder sequence capacity after replacing up to 3 full-res `<|image_pad|>`
+# spans with exact 384x384-area ViT spans (<= 3 * 198 = 594 tokens), and stored conditioning
+# length after dropping the 64-token system prefix.
+ENCODER_SEQ_LEN = 1024
+PROMPT_DROP_IDX = 64
+STORED_PROMPT_TOKENS = ENCODER_SEQ_LEN - PROMPT_DROP_IDX  # 960.
 VISION_MIN_PIXELS = 65536
 VISION_MAX_PIXELS = 1024 * 1024
 VISION_PIXEL_WIDTH = 1536  # 3 * 2 * 16 * 16.
@@ -135,8 +137,8 @@ _DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
     extra_regions=(
         ("uncond_prompt_embeds", (STORED_PROMPT_TOKENS, TEXT_EMBED_DIM), "bfloat16"),
         ("uncond_text_length", (1,), "int32"),
-        ("ref_latents", (MAX_REF_LATENT_TOKENS, PACKED_LATENT_DIM), "bfloat16"),
-        ("ref_grid", (2,), "int32"),
+        ("ref_latents", (VISION_MAX_IMAGES, MAX_REF_LATENT_TOKENS, PACKED_LATENT_DIM), "bfloat16"),
+        ("ref_grid", (VISION_MAX_IMAGES, 2), "int32"),
         ("has_ref_image", (1,), "int32"),
     ),
 )
@@ -252,11 +254,11 @@ RECIPE = Recipe(
                 state_row_bytes=_DEFAULT_STATE_ROW_BYTES,
                 page_bytes=0,
                 graph_bytes=5 << 30,
-                vision_bytes=32 << 20,
-                vision_slot_bytes=4 << 20,
+                vision_bytes=64 << 20,
+                vision_slot_bytes=12 << 20,
             ),
         }
     ),
     max_images=VISION_MAX_IMAGES,
-    image_bytes=32 << 20,
+    image_bytes=64 << 20,
 )

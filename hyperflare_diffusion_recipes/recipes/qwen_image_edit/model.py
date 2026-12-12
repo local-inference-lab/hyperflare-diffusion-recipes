@@ -73,6 +73,8 @@ from hyperflare_diffusion_recipes.recipes.qwen_image_edit.recipe import (
     STORED_PROMPT_TOKENS,
     TEXT_EMBED_DIM,
     VAE_REFERENCE_CANVASES,
+    VISION_FEATURES_PER_REQUEST,
+    VISION_MAX_IMAGES,
     VISION_PATCHES_PER_FEATURE,
     VISION_PIXEL_WIDTH,
     VISION_POSITION_EMBEDDINGS,
@@ -152,22 +154,25 @@ def _precompute_vit_patch_table(
 
 @dataclass
 class QwenEditVisionState:
-    """Recipe-private device storage for per-slot Qwen2.5-VL ViT + VAE reference encodings."""
+    """Recipe-private device storage for per-slot multi-image Qwen2.5-VL ViT + VAE reference encodings."""
 
     feature_slots: int
     request_slots: int
-    # Standard Helios vision-state trackers (generation & raw feature count per request slot).
+    max_images: int
+    # Standard Helios vision-state trackers (generation & cumulative raw feature count per request slot).
     generation: torch.Tensor        # int64[request_slots]
     count: torch.Tensor             # int32[request_slots]
     feature_slot: torch.Tensor      # int32[1] (bound to ValueSource::ImageFeatureSlot)
-    # Compacted 384x384-area Qwen2.5-VL ViT features and merged grid [gh_merged, gw_merged].
-    vit_features: torch.Tensor      # bf16[feature_slots, MAX_VIT_TOKENS, TEXT_EMBED_DIM]
-    vit_grid: torch.Tensor          # int32[feature_slots, 2]
-    # Aspect-matched ~1024x1024 packed VAE reference latents and packed grid [h_pack, w_pack].
-    vae_latents: torch.Tensor       # bf16[feature_slots, MAX_REF_LATENT_TOKENS, PACKED_LATENT_DIM]
-    vae_grid: torch.Tensor          # int32[feature_slots, 2]
-    # Raw Helios feature count written during the current vision epoch.
-    raw_features: torch.Tensor      # int32[feature_slots]
+    # Per-feature-slot committed image count (`0..max_images`).
+    image_count: torch.Tensor       # int32[feature_slots]
+    # Compacted 384x384-area Qwen2.5-VL ViT features and merged grid [gh_merged, gw_merged] per image.
+    vit_features: torch.Tensor      # bf16[feature_slots, max_images, MAX_VIT_TOKENS, TEXT_EMBED_DIM]
+    vit_grid: torch.Tensor          # int32[feature_slots, max_images, 2]
+    # Aspect-matched ~1024x1024 packed VAE reference latents and packed grid [h_pack, w_pack] per image.
+    vae_latents: torch.Tensor       # bf16[feature_slots, max_images, MAX_REF_LATENT_TOKENS, PACKED_LATENT_DIM]
+    vae_grid: torch.Tensor          # int32[feature_slots, max_images, 2]
+    # Per-image raw Helios feature counts written during the current vision epoch.
+    raw_features: torch.Tensor      # int32[feature_slots, max_images]
 
     @classmethod
     def allocate(
@@ -177,28 +182,39 @@ class QwenEditVisionState:
         request_slots: int,
         device: torch.device | str,
         dtype: torch.dtype = torch.bfloat16,
+        max_images: int = VISION_MAX_IMAGES,
         max_vit_tokens: int = MAX_VIT_TOKENS,
         text_embed_dim: int = TEXT_EMBED_DIM,
         max_ref_tokens: int = MAX_REF_LATENT_TOKENS,
         packed_latent_dim: int = PACKED_LATENT_DIM,
     ) -> QwenEditVisionState:
+        m = int(max_images)
+        if m <= 0:
+            raise ValueError(f"max_images must be positive, got {m}")
         return cls(
             feature_slots=int(feature_slots),
             request_slots=int(request_slots),
+            max_images=m,
             generation=torch.zeros((request_slots,), dtype=torch.int64, device=device),
             count=torch.zeros((request_slots,), dtype=torch.int32, device=device),
             feature_slot=torch.full((1,), -1, dtype=torch.int32, device=device),
-            vit_features=torch.zeros((feature_slots, max_vit_tokens, text_embed_dim), dtype=dtype, device=device),
-            vit_grid=torch.zeros((feature_slots, 2), dtype=torch.int32, device=device),
-            vae_latents=torch.zeros((feature_slots, max_ref_tokens, packed_latent_dim), dtype=dtype, device=device),
-            vae_grid=torch.zeros((feature_slots, 2), dtype=torch.int32, device=device),
-            raw_features=torch.zeros((feature_slots,), dtype=torch.int32, device=device),
+            image_count=torch.zeros((feature_slots,), dtype=torch.int32, device=device),
+            vit_features=torch.zeros(
+                (feature_slots, m, max_vit_tokens, text_embed_dim), dtype=dtype, device=device
+            ),
+            vit_grid=torch.zeros((feature_slots, m, 2), dtype=torch.int32, device=device),
+            vae_latents=torch.zeros(
+                (feature_slots, m, max_ref_tokens, packed_latent_dim), dtype=dtype, device=device
+            ),
+            vae_grid=torch.zeros((feature_slots, m, 2), dtype=torch.int32, device=device),
+            raw_features=torch.zeros((feature_slots, m), dtype=torch.int32, device=device),
         )
 
     def clear(self) -> None:
         self.generation.zero_()
         self.count.zero_()
         self.feature_slot.fill_(-1)
+        self.image_count.zero_()
         self.vit_features.zero_()
         self.vit_grid.zero_()
         self.vae_latents.zero_()
@@ -210,6 +226,7 @@ class QwenEditVisionState:
             self.generation,
             self.count,
             self.feature_slot,
+            self.image_count,
             self.vit_features,
             self.vit_grid,
             self.vae_latents,
@@ -222,11 +239,11 @@ class QwenEditVisionState:
             self.generation,
             self.count,
             self.feature_slot,
+            self.image_count,
             self.vit_grid,
             self.vae_grid,
             self.raw_features,
         )
-
 
 @dataclass(frozen=True)
 class QwenEditVisionInputs:
@@ -645,6 +662,7 @@ class PreparedQwenEditVisionGeneration(nn.Module):
         frame_index: torch.Tensor,
         submission_sequence: torch.Tensor,
         slots: int,
+        max_features_per_request: int = VISION_FEATURES_PER_REQUEST,
     ) -> None:
         super().__init__()
         self.encoder = encoder
@@ -654,6 +672,7 @@ class PreparedQwenEditVisionGeneration(nn.Module):
         self.frame_index = frame_index
         self.submission_sequence = submission_sequence
         self.slots = int(slots)
+        self.max_features_per_request = int(max_features_per_request)
 
         device = frame_index.device
         self.register_buffer("row_indices", torch.arange(1, dtype=torch.int64, device=device), persistent=False)
@@ -671,6 +690,11 @@ class PreparedQwenEditVisionGeneration(nn.Module):
             torch.arange(state.feature_slots, dtype=torch.int64, device=device),
             persistent=False,
         )
+        self.register_buffer(
+            "img_arange",
+            torch.arange(state.max_images, dtype=torch.int64, device=device),
+            persistent=False,
+        )
 
     def forward(self) -> None:
         e, i, s = self.encoder, self.inputs, self.state
@@ -685,6 +709,23 @@ class PreparedQwenEditVisionGeneration(nn.Module):
         fslot_raw = s.feature_slot.to(torch.int64).reshape(1)
         safe_fslot = fslot_raw.clamp(0, s.feature_slots - 1)
 
+        prev_gen = s.generation.index_select(0, safe_slot)
+        prev_count = s.count.index_select(0, safe_slot)
+        prev_img_count = s.image_count.index_select(0, safe_fslot)
+        is_first = offset == 0
+        is_continuation = (
+            (~is_first)
+            & (prev_gen == gen)
+            & (offset == prev_count)
+            & (prev_img_count > 0)
+            & (prev_img_count < s.max_images)
+        )
+        new_total_features = offset + features
+        target_img_idx = torch.where(is_first, torch.zeros_like(prev_img_count), prev_img_count).clamp(
+            0, s.max_images - 1
+        )
+        new_img_count = target_img_idx + 1
+
         valid = (
             (raw_slot >= 0)
             & (raw_slot < self.slots)
@@ -692,7 +733,8 @@ class PreparedQwenEditVisionGeneration(nn.Module):
             & (count > 0)
             & (count <= capacity)
             & (count % VISION_PATCHES_PER_FEATURE == 0)
-            & (offset == 0)
+            & (is_first | is_continuation)
+            & (new_total_features <= self.max_features_per_request)
             & (i.vision_cu_seqlens[0] == 0)
             & (i.vision_cu_seqlens[1] == count[0])
             & (fslot_raw >= 0)
@@ -719,27 +761,54 @@ class PreparedQwenEditVisionGeneration(nn.Module):
         finite = torch.isfinite(vit_features).all() & torch.isfinite(vae_latents).all()
         ok = valid & finite
 
-        # Publish into QwenEditVisionState[safe_fslot] and request trackers when `ok` is true.
+        # Publish into QwenEditVisionState[safe_fslot, target_img_idx] and clear stale slots on first image.
         fslot_mask = (self.fslot_arange == safe_fslot[0]) & ok[0]
+        img_match = self.img_arange == target_img_idx[0].to(torch.int64)
+        stale_clear = fslot_mask.view(s.feature_slots, 1) & is_first[0] & (self.img_arange > 0).view(1, s.max_images)
+        write_mask = fslot_mask.view(s.feature_slots, 1) & img_match.view(1, s.max_images)
+
         s.vit_features.copy_(
-            torch.where(fslot_mask.view(s.feature_slots, 1, 1), vit_features.unsqueeze(0), s.vit_features)
+            torch.where(
+                write_mask.view(s.feature_slots, s.max_images, 1, 1),
+                vit_features.view(1, 1, *vit_features.shape),
+                torch.where(stale_clear.view(s.feature_slots, s.max_images, 1, 1), 0, s.vit_features),
+            )
         )
         s.vit_grid.copy_(
-            torch.where(fslot_mask.view(s.feature_slots, 1), vit_grid.unsqueeze(0), s.vit_grid)
+            torch.where(
+                write_mask.view(s.feature_slots, s.max_images, 1),
+                vit_grid.view(1, 1, 2),
+                torch.where(stale_clear.view(s.feature_slots, s.max_images, 1), 0, s.vit_grid),
+            )
         )
         s.vae_latents.copy_(
-            torch.where(fslot_mask.view(s.feature_slots, 1, 1), vae_latents.unsqueeze(0), s.vae_latents)
+            torch.where(
+                write_mask.view(s.feature_slots, s.max_images, 1, 1),
+                vae_latents.view(1, 1, *vae_latents.shape),
+                torch.where(stale_clear.view(s.feature_slots, s.max_images, 1, 1), 0, s.vae_latents),
+            )
         )
         s.vae_grid.copy_(
-            torch.where(fslot_mask.view(s.feature_slots, 1), vae_grid.unsqueeze(0), s.vae_grid)
+            torch.where(
+                write_mask.view(s.feature_slots, s.max_images, 1),
+                vae_grid.view(1, 1, 2),
+                torch.where(stale_clear.view(s.feature_slots, s.max_images, 1), 0, s.vae_grid),
+            )
         )
         s.raw_features.copy_(
-            torch.where(fslot_mask, features.expand(s.feature_slots), s.raw_features)
+            torch.where(
+                write_mask,
+                features.view(1, 1).expand(s.feature_slots, s.max_images),
+                torch.where(stale_clear, 0, s.raw_features),
+            )
+        )
+        s.image_count.copy_(
+            torch.where(fslot_mask, new_img_count.expand(s.feature_slots), s.image_count)
         )
 
         slot_mask = (self.slot_arange == safe_slot[0]) & ok[0]
         s.generation.copy_(torch.where(slot_mask, gen.expand(self.slots), s.generation))
-        s.count.copy_(torch.where(slot_mask, features.expand(self.slots), s.count))
+        s.count.copy_(torch.where(slot_mask, new_total_features.expand(self.slots), s.count))
 
         write_diffusion_completion(
             completion_records=self.completion_records,
@@ -775,6 +844,7 @@ class QwenEditTextEncoder(nn.Module):
         drop_idx: int = PROMPT_DROP_IDX,
         encoder_seq_len: int = ENCODER_SEQ_LEN,
         max_vit_tokens: int = MAX_VIT_TOKENS,
+        max_images: int = VISION_MAX_IMAGES,
         image_token_id: int = QWEN_IMAGE_TOKEN_ID,
         vision_end_token_id: int = 151653,
         empty_t2i_token_ids: tuple[int, ...],
@@ -793,6 +863,9 @@ class QwenEditTextEncoder(nn.Module):
         self.image_token_id = int(image_token_id)
         self.vision_end_token_id = int(vision_end_token_id)
         self.max_vit_tokens = int(max_vit_tokens)
+        self.max_images = int(max_images)
+        if self.max_images <= 0:
+            raise ValueError(f"max_images must be positive, got {self.max_images}")
         self.hidden_size = int(cfg.hidden_size)
         self.num_heads = int(cfg.num_attention_heads)
         self.num_kv_heads = int(cfg.num_key_value_heads)
@@ -862,6 +935,7 @@ class QwenEditTextEncoder(nn.Module):
         raw_vis_idx: torch.Tensor,
         has_image: torch.Tensor,
         vit_grid: torch.Tensor,
+        raw_features: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -872,92 +946,125 @@ class QwenEditTextEncoder(nn.Module):
         torch.Tensor,
         torch.Tensor,
     ]:
-        """Compact raw tokens `[T_in]` -> `[T_enc]` and derive `[cond, uncond]` IDs, lens, 3-D pos, vit_idx."""
+        """Compact raw tokens `[T_in]` -> `[T_enc]` for 0..max_images inputs and derive `[cond, uncond]`."""
         t_in = raw_ids.shape[0]
         device = raw_ids.device
         in_pos = torch.arange(t_in, dtype=torch.int64, device=device)
         raw_len_i64 = raw_len.to(torch.int64).reshape(1)
         live_in = in_pos < raw_len_i64
-        is_vis_in = live_in & (raw_vis_idx >= 0) & has_image.reshape(1)
-        any_vis = is_vis_in.any()
 
-        # Locate the contiguous raw `<|image_pad|>` span [vis_start, vis_end).
+        vit_grids = vit_grid.unsqueeze(0) if vit_grid.ndim == 1 else vit_grid
+        num_slots = int(vit_grids.shape[0])
+        num_images = has_image.to(torch.int64).reshape(())
         big = torch.full_like(in_pos, t_in)
-        vis_start = torch.where(is_vis_in, in_pos, big).amin()
-        vis_end = torch.where(is_vis_in, in_pos + 1, torch.zeros_like(in_pos)).amax()
-        vis_start = torch.where(any_vis, vis_start, raw_len_i64[0])
-        vis_end = torch.where(any_vis, vis_end, raw_len_i64[0])
-
-        vit_gh = torch.where(any_vis, vit_grid[0].to(torch.int64).clamp_min(1), torch.ones((), dtype=torch.int64, device=device))
-        vit_gw = torch.where(any_vis, vit_grid[1].to(torch.int64).clamp_min(1), torch.ones((), dtype=torch.int64, device=device))
-        n_vit = torch.where(any_vis, vit_gh * vit_gw, torch.zeros((), dtype=torch.int64, device=device))
-        max_hw = torch.where(any_vis, torch.maximum(vit_gh, vit_gw), torch.zeros((), dtype=torch.int64, device=device))
-
-        suffix_len = (raw_len_i64[0] - vis_end).clamp_min(0)
-        cond_len = (vis_start + n_vit + suffix_len).clamp(1, self.encoder_seq_len)
+        zero_i64 = torch.zeros((), dtype=torch.int64, device=device)
+        one_i64 = torch.ones((), dtype=torch.int64, device=device)
 
         ep = self.enc_pos
-        is_pref = ep < vis_start
-        is_vit = (ep >= vis_start) & (ep < vis_start + n_vit)
-        is_suff = (ep >= vis_start + n_vit) & (ep < cond_len)
+        cond_ids = torch.zeros((self.encoder_seq_len,), dtype=torch.int64, device=device)
+        cond_vit_idx = torch.full((self.encoder_seq_len,), -1, dtype=torch.int64, device=device)
+        cond_pos_t = torch.zeros((self.encoder_seq_len,), dtype=torch.int64, device=device)
+        cond_pos_h = torch.zeros((self.encoder_seq_len,), dtype=torch.int64, device=device)
+        cond_pos_w = torch.zeros((self.encoder_seq_len,), dtype=torch.int64, device=device)
 
-        pref_src = ep.clamp(0, t_in - 1)
-        suff_src = (vis_end + (ep - (vis_start + n_vit))).clamp(0, t_in - 1)
-        pref_toks = raw_ids.index_select(0, pref_src)
+        enc_cursor = zero_i64
+        pos_cursor = zero_i64
+        prev_raw_end = zero_i64
+        raw_off = zero_i64
+        any_vis = torch.zeros((), dtype=torch.bool, device=device)
+        last_img_enc_end = zero_i64
+        last_img_pos_end = zero_i64
+
+        for img_idx in range(num_slots):
+            slot_active = num_images > img_idx
+            if raw_features is not None:
+                feat_m = raw_features[img_idx].to(torch.int64)
+                is_vis_m = (
+                    live_in
+                    & slot_active
+                    & (feat_m > 0)
+                    & (raw_vis_idx >= raw_off)
+                    & (raw_vis_idx < raw_off + feat_m)
+                )
+            elif img_idx == 0:
+                feat_m = zero_i64
+                is_vis_m = live_in & slot_active & (raw_vis_idx >= 0)
+            else:
+                feat_m = zero_i64
+                is_vis_m = torch.zeros_like(live_in)
+
+            has_m = is_vis_m.any()
+            any_vis = any_vis | has_m
+            start_m = torch.where(has_m, torch.where(is_vis_m, in_pos, big).amin(), raw_len_i64[0])
+            end_m = torch.where(has_m, torch.where(is_vis_m, in_pos + 1, zero_i64).amax(), raw_len_i64[0])
+
+            txt_len_m = (start_m - prev_raw_end).clamp_min(0)
+            is_txt_m = (ep >= enc_cursor) & (ep < enc_cursor + txt_len_m)
+            txt_src = (prev_raw_end + (ep - enc_cursor)).clamp(0, t_in - 1)
+            txt_toks = raw_ids.index_select(0, txt_src)
+            txt_pos_1d = pos_cursor + (ep - enc_cursor)
+            cond_ids = torch.where(is_txt_m, txt_toks, cond_ids)
+            cond_pos_t = torch.where(is_txt_m, txt_pos_1d, cond_pos_t)
+            cond_pos_h = torch.where(is_txt_m, txt_pos_1d, cond_pos_h)
+            cond_pos_w = torch.where(is_txt_m, txt_pos_1d, cond_pos_w)
+            enc_cursor = enc_cursor + txt_len_m
+            pos_cursor = pos_cursor + txt_len_m
+
+            vit_gh_m = torch.where(has_m, vit_grids[img_idx, 0].to(torch.int64).clamp_min(1), one_i64)
+            vit_gw_m = torch.where(has_m, vit_grids[img_idx, 1].to(torch.int64).clamp_min(1), one_i64)
+            n_vit_m = torch.where(has_m, vit_gh_m * vit_gw_m, zero_i64)
+            max_hw_m = torch.where(has_m, torch.maximum(vit_gh_m, vit_gw_m), zero_i64)
+
+            is_img_m = (ep >= enc_cursor) & (ep < enc_cursor + n_vit_m)
+            vit_local = (ep - enc_cursor).clamp(0, self.max_vit_tokens - 1)
+            vit_y = vit_local // vit_gw_m
+            vit_x = vit_local % vit_gw_m
+
+            cond_ids = torch.where(is_img_m, self.image_token_id, cond_ids)
+            cond_vit_idx = torch.where(is_img_m, img_idx * self.max_vit_tokens + vit_local, cond_vit_idx)
+            cond_pos_t = torch.where(is_img_m, pos_cursor, cond_pos_t)
+            cond_pos_h = torch.where(is_img_m, pos_cursor + vit_y, cond_pos_h)
+            cond_pos_w = torch.where(is_img_m, pos_cursor + vit_x, cond_pos_w)
+
+            enc_cursor = enc_cursor + n_vit_m
+            pos_cursor = pos_cursor + max_hw_m
+            last_img_enc_end = torch.where(has_m, enc_cursor, last_img_enc_end)
+            last_img_pos_end = torch.where(has_m, pos_cursor, last_img_pos_end)
+            prev_raw_end = torch.where(has_m, end_m, raw_len_i64[0])
+            raw_off = raw_off + feat_m
+
+        suff_len = (raw_len_i64[0] - prev_raw_end).clamp_min(0)
+        is_suff = (ep >= enc_cursor) & (ep < enc_cursor + suff_len)
+        suff_src = (prev_raw_end + (ep - enc_cursor)).clamp(0, t_in - 1)
         suff_toks = raw_ids.index_select(0, suff_src)
+        suff_pos_1d = pos_cursor + (ep - enc_cursor)
+        cond_ids = torch.where(is_suff, suff_toks, cond_ids)
+        cond_pos_t = torch.where(is_suff, suff_pos_1d, cond_pos_t)
+        cond_pos_h = torch.where(is_suff, suff_pos_1d, cond_pos_h)
+        cond_pos_w = torch.where(is_suff, suff_pos_1d, cond_pos_w)
 
-        cond_ids = torch.where(
-            is_pref,
-            pref_toks,
-            torch.where(is_vit, self.image_token_id, torch.where(is_suff, suff_toks, 0)),
-        )
-        vit_local = (ep - vis_start).clamp(0, self.max_vit_tokens - 1)
-        cond_vit_idx = torch.where(is_vit, vit_local, -1)
+        cond_len = (enc_cursor + suff_len).clamp(1, self.encoder_seq_len)
+        cond_pos_3d = torch.stack((cond_pos_t, cond_pos_h, cond_pos_w), dim=0)
 
-        # Exact Qwen2.5-VL 3-D mRoPE positions for cond:
-        # prefix -> (p, p, p); visual -> (vis_start, vis_start + k // gw, vis_start + k % gw);
-        # suffix -> (vis_start + max(gh, gw) + s, ...).
-        vit_y = vit_local // vit_gw
-        vit_x = vit_local % vit_gw
-        suff_pos_1d = vis_start + max_hw + (ep - (vis_start + n_vit))
-        cond_pos_t = torch.where(is_pref, ep, torch.where(is_vit, vis_start, torch.where(is_suff, suff_pos_1d, 0)))
-        cond_pos_h = torch.where(
-            is_pref, ep, torch.where(is_vit, vis_start + vit_y, torch.where(is_suff, suff_pos_1d, 0))
-        )
-        cond_pos_w = torch.where(
-            is_pref, ep, torch.where(is_vit, vis_start + vit_x, torch.where(is_suff, suff_pos_1d, 0))
-        )
-        cond_pos_3d = torch.stack((cond_pos_t, cond_pos_h, cond_pos_w), dim=0)  # [3, T_enc]
-
-        # Derive uncond on device:
-        # - Edit (`any_vis`): prefix + N_vit image tokens + `<|vision_end|>` + `<|im_end|>\n<|im_start|>assistant\n`.
-        # - T2I (`~any_vis`): constant empty system+user+assistant template.
-        tail_start = vis_start + n_vit + 1
+        is_keep = ep < last_img_enc_end
+        is_vend = ep == last_img_enc_end
+        tail_start = last_img_enc_end + 1
         img_uncond_len = (tail_start + self.turn_tail_len).clamp(1, self.encoder_seq_len)
-        is_vend = ep == (vis_start + n_vit)
         is_utail = (ep >= tail_start) & (ep < img_uncond_len)
         utail_idx = (ep - tail_start).clamp(0, self.turn_tail_len - 1)
         utail_toks = self.turn_tail_ids.index_select(0, utail_idx)
 
         img_uncond_ids = torch.where(
-            is_pref,
-            pref_toks,
-            torch.where(
-                is_vit,
-                self.image_token_id,
-                torch.where(is_vend, self.vision_end_token_id, torch.where(is_utail, utail_toks, 0)),
-            ),
+            is_keep,
+            cond_ids,
+            torch.where(is_vend, self.vision_end_token_id, torch.where(is_utail, utail_toks, 0)),
         )
-        img_uncond_vit_idx = cond_vit_idx
-        u_after_pos = vis_start + max_hw + (ep - (vis_start + n_vit))
+        img_uncond_vit_idx = torch.where(is_keep, cond_vit_idx, -1)
+        u_after_pos = last_img_pos_end + (ep - last_img_enc_end)
         u_after_mask = is_vend | is_utail
-        img_u_t = torch.where(is_pref, ep, torch.where(is_vit, vis_start, torch.where(u_after_mask, u_after_pos, 0)))
-        img_u_h = torch.where(
-            is_pref, ep, torch.where(is_vit, vis_start + vit_y, torch.where(u_after_mask, u_after_pos, 0))
-        )
-        img_u_w = torch.where(
-            is_pref, ep, torch.where(is_vit, vis_start + vit_x, torch.where(u_after_mask, u_after_pos, 0))
-        )
+        img_u_t = torch.where(is_keep, cond_pos_t, torch.where(u_after_mask, u_after_pos, 0))
+        img_u_h = torch.where(is_keep, cond_pos_h, torch.where(u_after_mask, u_after_pos, 0))
+        img_u_w = torch.where(is_keep, cond_pos_w, torch.where(u_after_mask, u_after_pos, 0))
         img_uncond_pos_3d = torch.stack((img_u_t, img_u_h, img_u_w), dim=0)
 
         t2i_len_i64 = self.empty_t2i_len.to(torch.int64)[0]
@@ -1035,6 +1142,7 @@ class QwenEditTextEncoder(nn.Module):
         has_image: torch.Tensor,
         vit_features: torch.Tensor,
         vit_grid: torch.Tensor,
+        raw_features: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode cond & uncond prompts and return post-drop `(cond_emb, cond_len, uncond_emb, uncond_len)`."""
         (
@@ -1046,14 +1154,26 @@ class QwenEditTextEncoder(nn.Module):
             uncond_len,
             uncond_pos_3d,
             uncond_vit_idx,
-        ) = self.compact_and_build_cond_uncond(raw_ids, raw_len, raw_vis_idx, has_image, vit_grid)
+        ) = self.compact_and_build_cond_uncond(
+            raw_ids,
+            raw_len,
+            raw_vis_idx,
+            has_image,
+            vit_grid,
+            raw_features=raw_features,
+        )
 
         ids_2 = torch.stack((cond_ids, uncond_ids), dim=0)
         lens_2 = torch.cat((cond_len, uncond_len), dim=0)
         pos_2 = torch.stack((cond_pos_3d, uncond_pos_3d), dim=1)  # [3, 2, T_enc]
         vidx_2 = torch.stack((cond_vit_idx, uncond_vit_idx), dim=0)
+        flat_vit = (
+            vit_features.reshape(-1, self.hidden_size)
+            if vit_features.ndim == 3
+            else vit_features
+        )
 
-        full_hidden = self._run_backbone(ids_2, lens_2, pos_2, vidx_2, vit_features)
+        full_hidden = self._run_backbone(ids_2, lens_2, pos_2, vidx_2, flat_vit)
         dropped = full_hidden[:, self.drop_idx :, :].contiguous()  # [2, STORED_PROMPT_TOKENS, 3584]
 
         cond_eff = (cond_len - self.drop_idx).clamp(1, self.stored_prompt_tokens)
@@ -1083,6 +1203,7 @@ class QwenEditDenoiser(nn.Module):
         resolutions: tuple[tuple[int, int], ...],
         max_prompt_tokens: int = STORED_PROMPT_TOKENS,
         max_ref_tokens: int = MAX_REF_LATENT_TOKENS,
+        max_images: int = VISION_MAX_IMAGES,
         base_image_seq_len: int = 256,
         max_image_seq_len: int = 8192,
         base_shift: float = 0.5,
@@ -1104,7 +1225,11 @@ class QwenEditDenoiser(nn.Module):
         self.transformer = transformer
         self.max_prompt_tokens = int(max_prompt_tokens)
         self.max_ref_tokens = int(max_ref_tokens)
-        self.total_img_tokens = self.out_tokens + self.max_ref_tokens
+        self.max_images = int(max_images)
+        if self.max_images <= 0:
+            raise ValueError(f"max_images must be positive, got {self.max_images}")
+        self.total_ref_tokens = self.max_images * self.max_ref_tokens
+        self.total_img_tokens = self.out_tokens + self.total_ref_tokens
         self.total_seq_len = self.max_prompt_tokens + self.total_img_tokens
         self.num_heads = int(transformer.config.num_attention_heads)
         self.head_dim = int(transformer.config.attention_head_dim)
@@ -1206,106 +1331,162 @@ class QwenEditDenoiser(nn.Module):
         s_next = torch.where(is_last, torch.zeros_like(s_next_stretched), s_next_stretched)
         return s_curr, s_next
 
+    def _normalize_ref_inputs(
+        self,
+        ref_latents: torch.Tensor,
+        ref_grid: torch.Tensor,
+        has_ref: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Normalize legacy 1-image or multi-image `(ref_latents, ref_grid, num_refs)` to `[1, M*R, 64]`, `[M, 2]`, scalar `num_refs`."""
+        device = ref_latents.device
+        num_refs = has_ref.to(torch.int64).reshape(()).clamp(0, self.max_images)
+
+        if ref_grid.ndim == 1:
+            grids = ref_grid.unsqueeze(0)
+        elif ref_grid.ndim == 3:
+            grids = ref_grid.squeeze(0)
+        else:
+            grids = ref_grid
+        if grids.shape[0] < self.max_images:
+            pad_g = torch.zeros((self.max_images - grids.shape[0], 2), dtype=grids.dtype, device=device)
+            grids = torch.cat((grids, pad_g), dim=0)
+        else:
+            grids = grids[: self.max_images]
+
+        if ref_latents.ndim == 3:
+            bsz, ref_len, dim = ref_latents.shape
+            if ref_len == self.total_ref_tokens:
+                flat_ref = ref_latents
+            elif ref_len == self.max_ref_tokens and self.max_images > 1:
+                pad_r = torch.zeros(
+                    (bsz, self.total_ref_tokens - ref_len, dim), dtype=ref_latents.dtype, device=device
+                )
+                flat_ref = torch.cat((ref_latents, pad_r), dim=1)
+            else:
+                flat_ref = ref_latents[:, : self.total_ref_tokens, :]
+        else:
+            bsz, slots_in, ref_len, dim = ref_latents.shape
+            if slots_in < self.max_images:
+                pad_r = torch.zeros(
+                    (bsz, self.max_images - slots_in, ref_len, dim), dtype=ref_latents.dtype, device=device
+                )
+                ref_latents = torch.cat((ref_latents, pad_r), dim=1)
+            flat_ref = ref_latents[:, : self.max_images, :, :].reshape(bsz, self.total_ref_tokens, dim)
+
+        return flat_ref, grids, num_refs
+
     def _build_rope_freqs(
         self,
         width: torch.Tensor,
         height: torch.Tensor,
-        ref_grid: torch.Tensor,
-        has_ref: torch.Tensor,
+        ref_grids: torch.Tensor,
+        num_refs: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Build complex `(img_freqs[N_out+N_ref, 64], txt_freqs[T_prompt, 64])` on device."""
-        # Select output canvas index matching (width, height).
+        """Build complex `(img_freqs[N_out + M*N_ref, 64], txt_freqs[T_prompt, 64])` with `t_ref = 1..M`."""
         matches = (self.out_widths == width.reshape(1)) & (self.out_heights == height.reshape(1))
         has_match = matches.any()
-        res_idx = torch.where(has_match, matches.to(torch.int64).argmax(), torch.zeros((), dtype=torch.int64, device=width.device))
+        res_idx = torch.where(
+            has_match, matches.to(torch.int64).argmax(), torch.zeros((), dtype=torch.int64, device=width.device)
+        )
 
         out_freqs = torch.view_as_complex(self.out_freqs_table.index_select(0, res_idx.reshape(1)).squeeze(0))
         out_max_idx = self.out_max_idx_table.index_select(0, res_idx.reshape(1)).squeeze(0)
 
-        # Build dynamic frame=1 RoPE frequencies for ref_grid = (ref_gh, ref_gw).
-        ref_gh = ref_grid[0].to(torch.int64).clamp(1, 256)
-        ref_gw = ref_grid[1].to(torch.int64).clamp(1, 256)
-        ref_row = torch.minimum((self.ref_arange // ref_gw).clamp_min(0), ref_gh - 1)
-        ref_col = self.ref_arange % ref_gw
+        grids = ref_grids.unsqueeze(0) if ref_grids.ndim == 1 else ref_grids
+        if grids.shape[0] < self.max_images:
+            pad_g = torch.zeros((self.max_images - grids.shape[0], 2), dtype=grids.dtype, device=width.device)
+            grids = torch.cat((grids, pad_g), dim=0)
+        num_refs_i64 = num_refs.to(torch.int64).reshape(())
 
-        half_h = ref_gh // 2
-        neg_h_count = ref_gh - half_h
-        h_is_neg = ref_row < neg_h_count
-        h_neg_idx = (4096 - neg_h_count + ref_row).clamp(0, 4095)
-        h_pos_idx = (ref_row - neg_h_count).clamp(0, 4095)
+        pos_f0 = torch.view_as_complex(self.pos_f0_real)
+        pos_f1 = torch.view_as_complex(self.pos_f1_real)
+        neg_f1 = torch.view_as_complex(self.neg_f1_real)
+        pos_f2 = torch.view_as_complex(self.pos_f2_real)
+        neg_f2 = torch.view_as_complex(self.neg_f2_real)
 
-        half_w = ref_gw // 2
-        neg_w_count = ref_gw - half_w
-        w_is_neg = ref_col < neg_w_count
-        w_neg_idx = (4096 - neg_w_count + ref_col).clamp(0, 4095)
-        w_pos_idx = (ref_col - neg_w_count).clamp(0, 4095)
+        freq_parts: list[torch.Tensor] = [out_freqs]
+        max_vid_idx = out_max_idx
+        for img_idx in range(self.max_images):
+            ref_gh = grids[img_idx, 0].to(torch.int64).clamp(1, 256)
+            ref_gw = grids[img_idx, 1].to(torch.int64).clamp(1, 256)
+            ref_row = torch.minimum((self.ref_arange // ref_gw).clamp_min(0), ref_gh - 1)
+            ref_col = self.ref_arange % ref_gw
 
-        f0 = torch.view_as_complex(self.pos_f0_real)[1:2].expand(self.max_ref_tokens, -1)
-        f1 = torch.where(
-            h_is_neg.unsqueeze(-1),
-            torch.view_as_complex(self.neg_f1_real).index_select(0, h_neg_idx),
-            torch.view_as_complex(self.pos_f1_real).index_select(0, h_pos_idx),
-        )
-        f2 = torch.where(
-            w_is_neg.unsqueeze(-1),
-            torch.view_as_complex(self.neg_f2_real).index_select(0, w_neg_idx),
-            torch.view_as_complex(self.pos_f2_real).index_select(0, w_pos_idx),
-        )
-        ref_freqs = torch.cat((f0, f1, f2), dim=-1)
-        img_freqs = torch.cat((out_freqs, ref_freqs), dim=0)  # [N_out + N_ref, 64]
+            half_h = ref_gh // 2
+            neg_h_count = ref_gh - half_h
+            h_is_neg = ref_row < neg_h_count
+            h_neg_idx = (4096 - neg_h_count + ref_row).clamp(0, 4095)
+            h_pos_idx = (ref_row - neg_h_count).clamp(0, 4095)
 
-        ref_max_idx = torch.maximum(half_h, half_w)
-        max_vid_idx = torch.where(has_ref.reshape(()).bool(), torch.maximum(out_max_idx, ref_max_idx), out_max_idx)
+            half_w = ref_gw // 2
+            neg_w_count = ref_gw - half_w
+            w_is_neg = ref_col < neg_w_count
+            w_neg_idx = (4096 - neg_w_count + ref_col).clamp(0, 4095)
+            w_pos_idx = (ref_col - neg_w_count).clamp(0, 4095)
+
+            frame_t = img_idx + 1
+            f0 = pos_f0[frame_t : frame_t + 1].expand(self.max_ref_tokens, -1)
+            f1 = torch.where(h_is_neg.unsqueeze(-1), neg_f1.index_select(0, h_neg_idx), pos_f1.index_select(0, h_pos_idx))
+            f2 = torch.where(w_is_neg.unsqueeze(-1), neg_f2.index_select(0, w_neg_idx), pos_f2.index_select(0, w_pos_idx))
+            freq_parts.append(torch.cat((f0, f1, f2), dim=-1))
+
+            ref_max_idx = torch.maximum(half_h, half_w)
+            is_active = num_refs_i64 > img_idx
+            max_vid_idx = torch.where(is_active, torch.maximum(max_vid_idx, ref_max_idx), max_vid_idx)
+
+        img_freqs = torch.cat(freq_parts, dim=0)
         txt_pos = (max_vid_idx + self.txt_arange).clamp(0, 4095)
         txt_freqs = torch.view_as_complex(self.pos_freqs_real).index_select(0, txt_pos)
         return img_freqs, txt_freqs
 
     def _build_varlen_permutation(
         self,
-        n_ref_act: torch.Tensor,
+        n_ref_acts: torch.Tensor,
         txt_len: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute `(gather_idx, scatter_idx, cu_seqlens)` packing `[out_img, ref_act, txt_act, pad]`.
-
-        In the original concatenated stream `[txt (0..T), out_img (T..T+N_out), ref_img (T+N_out..T+N_out+N_ref)]`,
-        active tokens occupy three contiguous ranges:
-        - `out_img`: `[T .. T + N_out)` (always active)
-        - `ref_act`: `[T + N_out .. T + N_out + n_ref_act)`
-        - `txt_act`: `[0 .. txt_len)`
-        Packing active tokens contiguously into `[0 .. L_act)` lets `varlen_attn_out` run true
-        FlashAttention with `cu_seqlens = [0, L_act, total_seq_len]` and zero padding attention.
-        """
+        """Compute `(gather_idx, scatter_idx, cu_seqlens)` packing `[out_img, ref_0..M-1_act, txt_act, pad]`."""
         t_cap = self.max_prompt_tokens
         n_out = self.out_tokens
-        n_ref = n_ref_act.to(torch.int64).reshape(())
         n_txt = txt_len.to(torch.int64).reshape(())
+        acts = n_ref_acts.to(torch.int64).reshape(-1)
+        if acts.numel() == 1 and self.max_images > 1:
+            pad_a = torch.zeros((self.max_images - 1,), dtype=torch.int64, device=acts.device)
+            acts = torch.cat((acts, pad_a), dim=0)
 
         p = self.total_arange
-        end_ref = n_out + n_ref
-        end_txt = end_ref + n_txt
+        gather_idx = torch.zeros_like(p)
 
-        # Compact order:
-        # [0 .. n_out)               <- out_img: t_cap + p
-        # [n_out .. n_out+n_ref)     <- ref_act: t_cap + p
-        # [n_out+n_ref .. end_txt)   <- txt_act: p - end_ref
-        # [end_txt .. end_txt+(T-n_txt)) <- txt_pad: n_txt + (p - end_txt)
-        # [remaining)                <- ref_pad: t_cap + n_out + n_ref + (p - end_txt_pad)
-        end_txt_pad = end_txt + (t_cap - n_txt)
-        gather_idx = torch.where(
-            p < end_ref,
-            t_cap + p,
-            torch.where(
-                p < end_txt,
-                p - end_ref,
-                torch.where(
-                    p < end_txt_pad,
-                    n_txt + (p - end_txt),
-                    t_cap + n_out + n_ref + (p - end_txt_pad),
-                ),
-            ),
-        ).clamp(0, self.total_seq_len - 1)
+        cursor = torch.full((), n_out, dtype=torch.int64, device=p.device)
+        gather_idx = torch.where(p < cursor, t_cap + p, gather_idx)
 
-        # Inverse permutation mapping original index `orig` -> compact index `compact`.
+        for m in range(self.max_images):
+            act_m = acts[m]
+            orig_base = t_cap + n_out + m * self.max_ref_tokens
+            next_cursor = cursor + act_m
+            in_seg = (p >= cursor) & (p < next_cursor)
+            gather_idx = torch.where(in_seg, orig_base + (p - cursor), gather_idx)
+            cursor = next_cursor
+
+        end_txt = cursor + n_txt
+        in_txt = (p >= cursor) & (p < end_txt)
+        gather_idx = torch.where(in_txt, p - cursor, gather_idx)
+        cursor = end_txt
+
+        end_txt_pad = cursor + (t_cap - n_txt)
+        in_txt_pad = (p >= cursor) & (p < end_txt_pad)
+        gather_idx = torch.where(in_txt_pad, n_txt + (p - cursor), gather_idx)
+        cursor = end_txt_pad
+
+        for m in range(self.max_images):
+            act_m = acts[m]
+            pad_m = self.max_ref_tokens - act_m
+            orig_pad_base = t_cap + n_out + m * self.max_ref_tokens + act_m
+            next_cursor = cursor + pad_m
+            in_pad = (p >= cursor) & (p < next_cursor)
+            gather_idx = torch.where(in_pad, orig_pad_base + (p - cursor), gather_idx)
+            cursor = next_cursor
+
+        gather_idx = gather_idx.clamp(0, self.total_seq_len - 1)
         scatter_idx = torch.empty_like(gather_idx)
         scatter_idx.scatter_(0, gather_idx, p)
 
@@ -1443,21 +1624,23 @@ class QwenEditDenoiser(nn.Module):
         sigma_curr, sigma_next = self._compute_sigmas(step_index, total_steps)
         timestep = sigma_curr.reshape(1)  # QwenImageTransformer2DModel expects t = sigma (timetep/1000).
 
-        img_freqs, txt_freqs = self._build_rope_freqs(width, height, ref_grid, has_ref)
-        n_ref_act = torch.where(
-            has_ref.reshape(()).bool(),
-            (ref_grid[0].to(torch.int64) * ref_grid[1].to(torch.int64)).clamp(0, self.max_ref_tokens),
-            torch.zeros((), dtype=torch.int64, device=latents.device),
+        flat_ref_latents, ref_grids, num_refs = self._normalize_ref_inputs(ref_latents, ref_grid, has_ref)
+        img_freqs, txt_freqs = self._build_rope_freqs(width, height, ref_grids, num_refs)
+        slot_indices = torch.arange(self.max_images, dtype=torch.int64, device=latents.device)
+        n_ref_acts = torch.where(
+            slot_indices < num_refs,
+            (ref_grids[:, 0].to(torch.int64) * ref_grids[:, 1].to(torch.int64)).clamp(0, self.max_ref_tokens),
+            torch.zeros((self.max_images,), dtype=torch.int64, device=latents.device),
         )
 
         model_dtype = cond_prompt_embeds.dtype
-        latent_input = torch.cat((latents.to(dtype=model_dtype), ref_latents.to(dtype=model_dtype)), dim=1)
+        latent_input = torch.cat((latents.to(dtype=model_dtype), flat_ref_latents.to(dtype=model_dtype)), dim=1)
 
         cond_pred = self._run_transformer_single(
-            latent_input, cond_prompt_embeds, cond_text_length, n_ref_act, timestep, img_freqs, txt_freqs
+            latent_input, cond_prompt_embeds, cond_text_length, n_ref_acts, timestep, img_freqs, txt_freqs
         )
         uncond_pred = self._run_transformer_single(
-            latent_input, uncond_prompt_embeds, uncond_text_length, n_ref_act, timestep, img_freqs, txt_freqs
+            latent_input, uncond_prompt_embeds, uncond_text_length, n_ref_acts, timestep, img_freqs, txt_freqs
         )
 
         cfg = true_cfg_scale.to(torch.float32).reshape(1, 1, 1)
