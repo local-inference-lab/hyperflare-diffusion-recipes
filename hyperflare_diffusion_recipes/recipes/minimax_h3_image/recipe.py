@@ -9,12 +9,17 @@ memory planning run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, param
+from ignition.parameters import (
+    ParameterContext,
+    ParameterScope,
+    RecipeParameters,
+    param,
+)
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
@@ -40,6 +45,22 @@ _MINIMAX_H3_IMAGE_STORED_BYTES = 135_341_316_848
 # Resident T2I device weights after dropping Qwen3-VL layers 50..63, lm_head, visual tower, and VAE encoder.
 _MINIMAX_H3_IMAGE_DEVICE_BYTES = 123_500_000_000
 
+TP_SIZES = (1, 2, 4)
+# Only the BF16 projection matrices are partitioned. The 50 packed blocks and
+# two text refiners share the attention and SwiGLU geometry. Only packed blocks
+# project the timestep to six modulation vectors for each of three modalities.
+_DIT_WIDTH = 5376
+_SHARDED_BYTES = 2 * _DIT_WIDTH * (
+    (50 + 2) * (4 * 56 * 128 + 3 * 14336) + 50 * 6 * 3 * 2688
+)
+_REPLICATED_BYTES = _MINIMAX_H3_IMAGE_DEVICE_BYTES - _SHARDED_BYTES
+
+_DEFAULT_CANVASES = DiffusionResolutionsParameters(
+    catalog=DEFAULT_RESOLUTIONS,
+    spatial_multiple=CANVAS_MULTIPLE,
+    min_side=512,
+    max_side=4096,
+)
 # Worst-case default slot row size at 2048x2048 (64x64 patches = 4,096 rows of 96 FP32 values)
 # plus 512 BF16 prompt embedding vectors of width 5,120.
 _DEFAULT_MAX_IMAGE_TOKENS = (2048 // CANVAS_MULTIPLE) * (2048 // CANVAS_MULTIPLE)
@@ -56,12 +77,7 @@ _DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
 class MiniMaxH3ImageParameters(RecipeParameters):
     """Preparation parameters for MiniMax-H3-Image text-to-image serving."""
 
-    resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
-        catalog=DEFAULT_RESOLUTIONS,
-        spatial_multiple=CANVAS_MULTIPLE,
-        min_side=512,
-        max_side=4096,
-    )
+    resolutions: DiffusionResolutionsParameters = _DEFAULT_CANVASES
     max_text_tokens: int = param(
         DEFAULT_MAX_TEXT_TOKENS,
         flag="--max-text-tokens",
@@ -98,6 +114,8 @@ class MiniMaxH3ImageParameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if context.world_size is not None and (type(context.world_size) is not int or context.world_size not in TP_SIZES):
+            raise UsageError(f"minimax-h3-image requires 1, 2 or 4 ranks, got {context.world_size}")
         if self.steps != FIXED_PDD_STEPS:
             raise UsageError(
                 f"minimax-h3-image uses a fixed {FIXED_PDD_STEPS}-step PDD schedule, got {self.steps}"
@@ -106,6 +124,27 @@ class MiniMaxH3ImageParameters(RecipeParameters):
             raise UsageError(
                 f"minimax-h3-image requires prompt_encoder={PROMPT_ENCODER_RAW_TEXT!r}, got {self.prompt_encoder!r}"
             )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        # Ignition divides the full resident estimate evenly before calling this hook.
+        world = context.world_size or 1
+        return super().adjust_weights_bytes(weights_bytes, context) + _REPLICATED_BYTES * (world - 1) // world
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        costs = super().adjust_rank_costs(costs, context)
+        canvases = self.resolutions.parsed()
+        patches = max(res.area for res in canvases) // CANVAS_MULTIPLE**2
+        row_bytes = estimate_diffusion_state_row_bytes(
+            prompt_shape=(self.max_text_tokens, TEXT_EMBED_DIM), latent_shape=(patches, _PATCH_DIM)
+        )
+        world = context.world_size or 1
+        graph_bytes = costs.graph_bytes + sum(3 * res.area for res in canvases)
+        if world > 1:
+            # Two PCIe slots, each with up to world pull and payload shards,
+            # two tagged shards per peer, and a two-shot payload plus result.
+            payload = (self.max_text_tokens + patches) * _DIT_WIDTH * 2
+            graph_bytes += 8 * world * payload
+        return replace(costs, state_row_bytes=row_bytes, graph_bytes=graph_bytes)
 
 
 def prepare(
@@ -120,23 +159,31 @@ def prepare(
     ranks=None,
 ):
     """Prepare captured ENCODE, DENOISE, and DECODE graphs for MiniMax-H3-Image."""
-    from .bootstrap import PreparationConfig, prepare as prepare_model
+    from ignition.preparation.rank_group import prepare_group
 
-    if plan.world_size != 1 or ranks is not None:
-        raise NotImplementedError(
-            "MiniMax-H3-Image multi-rank tensor-parallel capture is not implemented yet; "
-            "single-rank preparation runs via bootstrap.prepare(...)"
-        )
-    kwargs = common_preparation_kwargs(
-        plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs
+    from .bootstrap import PreparationConfig
+    from .bootstrap import prepare as prepare_rank
+
+    config = PreparationConfig(
+        **common_preparation_kwargs(
+            plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs
+        ),
+        devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
+        hosts=None if ranks is None else ranks.hosts,
+        revision=plan.checkpoint.revision,
     )
-    config = PreparationConfig(**kwargs)
-    return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)
+    if plan.world_size == 1:
+        return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
+    return prepare_group(
+        snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
+        ranks=ranks, checkpoint=plan.checkpoint,
+    )
 
 
 def usage(prepared):
     """Report per-rank device memory usage after preparation."""
-    return (RankUsage(prepared.memory_report["pages"], prepared.memory_report["free_device_bytes"]),)
+    report = prepared.memory_report
+    return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
 RECIPE = Recipe(
@@ -164,9 +211,8 @@ RECIPE = Recipe(
     ),
     ranks=MappingProxyType(
         {
-            2: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30),
-            4: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30),
-            8: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30),
+            world: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30)
+            for world in TP_SIZES
         }
     ),
 )
