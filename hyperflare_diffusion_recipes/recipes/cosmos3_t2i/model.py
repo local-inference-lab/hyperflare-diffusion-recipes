@@ -823,8 +823,13 @@ class Cosmos3VelocityPredictor(nn.Module):
                 prefix_pos = torch.arange(prefix_len, device=device, dtype=torch.int32)
             prefix_valid = prefix_pos.unsqueeze(0) < live_len.unsqueeze(1)
             vision_valid = self.vision_valid_mask.expand(batch_size, self.patch_tokens)
-            key_valid_mask: torch.Tensor | None = torch.cat((prefix_valid, vision_valid), dim=1).view(
+            key_valid = torch.cat((prefix_valid, vision_valid), dim=1).view(
                 batch_size, 1, 1, prefix_len + self.patch_tokens
+            )
+            zeros = torch.zeros((), device=device, dtype=target_dtype)
+            neg_inf = torch.full((), float("-inf"), device=device, dtype=target_dtype)
+            key_valid_mask: torch.Tensor | None = torch.where(key_valid, zeros, neg_inf).expand(
+                batch_size, 1, self.patch_tokens, prefix_len + self.patch_tokens
             )
         else:
             default_offset = torch.full(

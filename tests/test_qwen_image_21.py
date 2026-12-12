@@ -1413,3 +1413,72 @@ def test_qwen_image_21_e2e_export_inspect_and_native_flare_serve(tmp_path: Path)
         f"flare run did not exit cleanly on SIGTERM (code {server_proc.returncode})\n"
         f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     )
+
+
+def test_qwen_image_21_denoiser_uses_additive_float_sdpa_key_mask(monkeypatch):
+    """QwenImage21Denoiser passes a zero-copy additive float key mask rather than bool to SDPA."""
+    import torch.nn.functional as F
+
+    transformer = QwenImage21Transformer2DModel(
+        patch_size=1,
+        in_channels=16,
+        out_channels=16,
+        num_layers=2,
+        attention_head_dim=32,
+        num_attention_heads=2,
+        context_in_dim=32,
+        mlp_ratio=2,
+        axes_dims_rope=(8, 12, 12),
+    ).eval()
+    denoiser = QwenImage21Denoiser(
+        transformer,
+        width=64,
+        height=64,
+        max_text_tokens=16,
+        drop_idx=4,
+        num_steps=2,
+        sample_sigmas=(1.0, 0.5),
+        vae_spatial_compression=16,
+    ).eval()
+
+    captured_masks: list[tuple[torch.dtype, tuple[int, ...], tuple[int, ...], torch.Tensor]] = []
+    orig_sdpa = F.scaled_dot_product_attention
+
+    def spy_sdpa(query, key, value, attn_mask=None, **kwargs):
+        if attn_mask is not None:
+            captured_masks.append((attn_mask.dtype, tuple(attn_mask.shape), tuple(attn_mask.stride()), attn_mask.detach().clone()))
+        return orig_sdpa(query, key, value, attn_mask=attn_mask, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", spy_sdpa)
+    torch.manual_seed(7)
+    latents = torch.randn(1, denoiser.num_image_tokens, denoiser.latent_channels, dtype=torch.float32)
+    prefix_kv = torch.randn(
+        1, 16, len(transformer.transformer_blocks), 2, transformer.config.num_attention_heads, transformer.config.attention_head_dim
+    )
+    text_length = torch.tensor([9], dtype=torch.int32)  # effective prefix len = 9 - 4 = 5
+
+    with torch.no_grad():
+        vel_additive = denoiser.predict_velocity(latents, prefix_kv, 0, text_length=text_length)
+
+    assert len(captured_masks) == len(transformer.transformer_blocks)
+    for mask_dtype, mask_shape, mask_stride, mask_tensor in captured_masks:
+        assert mask_dtype == latents.dtype
+        assert mask_dtype != torch.bool
+        assert mask_shape == (1, 1, denoiser.num_image_tokens, 16 + denoiser.num_image_tokens)
+        assert mask_stride[2] == 0, "query axis must be a zero-copy broadcast view"
+        row = mask_tensor[0, 0, 0]
+        assert torch.all(row[:5] == 0.0)
+        assert torch.all(torch.isneginf(row[5:16]))
+        assert torch.all(row[16:] == 0.0)
+
+    # Verify exact numerical parity against boolean-mask SDPA.
+    def bool_mask_sdpa(query, key, value, attn_mask=None, **kwargs):
+        if attn_mask is not None:
+            attn_mask = attn_mask == 0.0
+        return orig_sdpa(query, key, value, attn_mask=attn_mask, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", bool_mask_sdpa)
+    with torch.no_grad():
+        vel_bool = denoiser.predict_velocity(latents, prefix_kv, 0, text_length=text_length)
+
+    torch.testing.assert_close(vel_additive, vel_bool, atol=1e-6, rtol=1e-6)

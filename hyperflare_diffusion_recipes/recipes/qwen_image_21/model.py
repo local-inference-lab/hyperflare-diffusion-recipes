@@ -154,6 +154,25 @@ def _apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
     return torch.view_as_real(x_complex * freqs_view).flatten(3).type_as(x)
 
 
+def _key_valid_additive_mask(
+    key_valid: torch.Tensor,
+    *,
+    query_len: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Build a zero-copy `(B, 1, S_q, S_kv)` additive float key mask for PyTorch SDPA.
+
+    Boolean masks disable fast cuDNN/CUTLASS FMHA kernels on Blackwell GPUs; a
+    matching-dtype `0.0`/`-inf` view expanded across queries preserves exact
+    masked softmax semantics with zero host synchronization or 2-D allocation.
+    """
+    zeros = torch.zeros((), device=key_valid.device, dtype=dtype)
+    neg_inf = torch.full((), float("-inf"), device=key_valid.device, dtype=dtype)
+    return torch.where(key_valid[:, None, None, :], zeros, neg_inf).expand(
+        key_valid.shape[0], 1, query_len, key_valid.shape[1]
+    )
+
+
 class QwenImage21PrefixEncoder(nn.Module):
     """Combined Qwen3-VL text encoder and causal transformer prefix KV extractor.
 
@@ -660,7 +679,11 @@ class QwenImage21Denoiser(nn.Module):
                 )
             prefix_valid = self.prefix_indices.unsqueeze(0) < effective_len.unsqueeze(1)
             key_valid = torch.cat((prefix_valid, self.target_valid.expand(batch_size, -1)), dim=1)
-            attn_mask: torch.Tensor | None = key_valid[:, None, None, :]
+            attn_mask: torch.Tensor | None = _key_valid_additive_mask(
+                key_valid,
+                query_len=self.num_image_tokens,
+                dtype=hidden_states.dtype,
+            )
         else:
             frame_freq = self.frame_freqs.index_select(0, self.full_prefix_len).expand(
                 self.num_image_tokens, -1
@@ -675,7 +698,11 @@ class QwenImage21Denoiser(nn.Module):
                 key_valid = torch.cat(
                     (prefix_valid, self.target_valid.expand(batch_size, -1)), dim=1
                 )
-                attn_mask = key_valid[:, None, None, :]
+                attn_mask = _key_valid_additive_mask(
+                    key_valid,
+                    query_len=self.num_image_tokens,
+                    dtype=hidden_states.dtype,
+                )
             else:
                 attn_mask = None
 
