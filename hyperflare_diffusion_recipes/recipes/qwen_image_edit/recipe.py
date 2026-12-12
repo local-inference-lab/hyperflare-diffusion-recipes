@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Qwen-Image-Edit-2509 single-GPU image editing recipe declaration.
+"""Qwen-Image-Edit-2509 image editing recipe declaration.
 
 Imports no GPU, PyTorch, or Diffusers modules so CLI help, resolution, and
 memory planning run offline without a CUDA runtime.
@@ -9,12 +9,12 @@ memory planning run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, VisionParameters, param
+from ignition.parameters import ParameterContext, ParameterGroup, ParameterScope, RecipeParameters, VisionParameters, param
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
@@ -143,8 +143,54 @@ _DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
 
 
 @dataclass(frozen=True)
+class CFGParallelParameters(ParameterGroup):
+    """Split predictions, not weights or request state, across two local GPUs."""
+
+    cfg_parallel: bool = param(
+        False,
+        flag="--cfg-parallel",
+        group="diffusion options",
+        help="run conditional and unconditional denoising on separate local SM120 GPUs",
+        scope=ParameterScope.DEPLOYMENT,
+    )
+
+    @property
+    def ranks(self) -> int:
+        return 2 if self.cfg_parallel else 1
+
+    def filter_world_sizes(self, world_sizes, context):
+        return tuple(size for size in world_sizes if size == self.ranks)
+
+    def validate(self, context: ParameterContext) -> None:
+        if type(self.cfg_parallel) is not bool:
+            raise UsageError("cfg_parallel must be a boolean")
+        if context.world_size is not None and context.world_size != self.ranks:
+            raise UsageError("Qwen-Image-Edit requires one GPU by default or two GPUs with --cfg-parallel")
+        if self.cfg_parallel and context.world_size is not None and any(g.capability != (12, 0) for g in context.gpus):
+            raise UsageError("--cfg-parallel requires two SM120 GPUs")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        # Ignition divides the checkpoint estimate by the rank count before this hook.
+        return weights_bytes * (context.world_size or 1)
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        if not self.cfg_parallel:
+            return costs
+        patches = max(r.area for r in context.root.resolutions.parsed()) // PATCH_STRIDE**2
+        # Each rank retains the FP32 sample and the BF16 reference at the largest patch capacity.
+        extra = max(0, patches - MAX_REF_LATENT_TOKENS) * PACKED_LATENT_DIM * (4 + 2 * VISION_MAX_IMAGES)
+        # Two IPC slots, the gathered prediction pair and channel metadata fit in 8 MiB at 1536x1536.
+        return replace(costs, state_row_bytes=costs.state_row_bytes + extra, graph_bytes=costs.graph_bytes + (8 << 20))
+
+    def manifest_parameters(self, context: ParameterContext):
+        return super().manifest_parameters(context) if self.cfg_parallel else []
+
+
+@dataclass(frozen=True)
 class QwenImageEditParameters(RecipeParameters):
-    """Preparation parameters for single-GPU Qwen-Image-Edit-2509 serving."""
+    """Preparation parameters for Qwen-Image-Edit-2509 serving."""
+
+    guidance: CFGParallelParameters = CFGParallelParameters()
 
     resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
         catalog=DEFAULT_RESOLUTIONS,
@@ -178,6 +224,8 @@ class QwenImageEditParameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.multi_host or self.roce_ring or self.roce_chain:
+            raise UsageError("Qwen-Image-Edit requires local GPUs")
         if self.vision.language_model_only:
             raise UsageError("qwen-image-edit requires image input support (omit --language-model-only)")
         if self.prompt_encoder != PROMPT_ENCODER_JINJA:
@@ -200,12 +248,23 @@ def prepare(
     """Prepare captured VISION, ENCODE, DENOISE, and DECODE graphs for Qwen-Image-Edit-2509."""
     from .bootstrap import PreparationConfig, prepare as prepare_model
 
-    if plan.world_size != 1 or ranks is not None:
-        raise ValueError("Qwen-Image-Edit preparation supports one local GPU")
+    if ranks is not None or plan.world_size != plan.parameters.guidance.ranks:
+        raise ValueError("Qwen-Image-Edit local GPU count does not match CFG placement")
     kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs
     )
-    config = PreparationConfig(**kwargs)
+    config = PreparationConfig(**kwargs, revision=plan.checkpoint.revision)
+    if plan.world_size == 2:
+        from functools import partial
+
+        from ignition.preparation.rank_group import prepare_group
+
+        prepare_rank = partial(
+            prepare_model,
+            model_id=plan.checkpoint.repository,
+            served_model_name=plan.checkpoint.served_model_name or RECIPE.served_model_name,
+        )
+        return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage)
     return prepare_model(
         snapshot,
         config,
@@ -217,8 +276,9 @@ def prepare(
 
 
 def usage(prepared):
-    """Report single-rank device memory usage after preparation."""
-    return (RankUsage(prepared.memory_report["pages"], prepared.memory_report["free_device_bytes"]),)
+    """Report each rank's available memory after graph capture."""
+    report = prepared.memory_report
+    return tuple(RankUsage(r["pages"], r["free_device_bytes"]) for r in report.get("ranks", (report,)))
 
 
 RECIPE = Recipe(
@@ -247,15 +307,16 @@ RECIPE = Recipe(
         vision=VisionParameters(),
     ),
     ranks=MappingProxyType(
-        {
-            1: RankCosts(
+        dict.fromkeys(
+            (1, 2),
+            RankCosts(
                 state_row_bytes=_DEFAULT_STATE_ROW_BYTES,
                 page_bytes=0,
                 graph_bytes=5 << 30,
                 vision_bytes=32 << 20,
                 vision_slot_bytes=4 << 20,
             ),
-        }
+        )
     ),
     max_images=VISION_MAX_IMAGES,
     image_bytes=32 << 20,

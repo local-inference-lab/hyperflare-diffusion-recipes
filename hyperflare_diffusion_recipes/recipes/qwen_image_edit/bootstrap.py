@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Preparation bootstrap for single-GPU Qwen-Image-Edit-2509 (`text+image -> image`) cores.
+"""Preparation bootstrap for Qwen-Image-Edit-2509 (`text+image -> image`) cores.
 
 Prepares one zero-KV pure-diffusion `PreparedModel` combining:
 - Vision encoding graphs (`vision_p*`) accepting Helios `ImageSettings::Qwen` `[-1, 1]`
@@ -25,7 +25,8 @@ Prepares one zero-KV pure-diffusion `PreparedModel` combining:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass, field, replace
 import gc
 import hashlib
 import json
@@ -52,7 +53,7 @@ from ignition.preparation.frontend import (
 )
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.persistent import persistent_empty
-from ignition.preparation.rebuild_manifest import WeightDeclaration, declare_weights
+from ignition.preparation.rebuild_manifest import Replicated, WeightDeclaration, annotate_partition, declare_weights, declared_views
 from ignition.preparation.runtime_core import (
     CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
     capture_graph,
@@ -61,6 +62,7 @@ from ignition.preparation.runtime_core import (
 )
 from tokenizers import Tokenizer
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 
@@ -81,7 +83,9 @@ from hyperflare_diffusion_recipes.components.state_layout import (
     DiffusionStateArena,
     DiffusionStateLayout,
 )
+from hyperflare_diffusion_recipes.recipes.qwen_image_edit.collectives import PredictionGather
 from hyperflare_diffusion_recipes.recipes.qwen_image_edit.model import (
+    CFGBranch,
     PreparedQwenEditVisionGeneration,
     QwenEditDecoder,
     QwenEditDenoiser,
@@ -758,15 +762,38 @@ def _qwen_edit_identity(
 
 @dataclass(frozen=True)
 class PreparationConfig(BasePreparationConfig):
-    """Preparation settings for single-GPU Qwen-Image-Edit-2509 graph capture."""
+    """Placement and precision for local Qwen-Image-Edit-2509 graph capture."""
 
     parameters: QwenImageEditParameters = field(default_factory=lambda: RECIPE.parameters)
     device: int = 0
     dtype: torch.dtype = torch.bfloat16
+    revision: str = RECIPE.checkpoints[0].revision
+
+    @property
+    def devices(self) -> tuple[int, ...]:
+        return (0, 1) if self.parameters.guidance.cfg_parallel else (self.device,)
+
+    def rank_device(self, rank: int, group, storage) -> int:
+        world = len(self.devices)
+        if type(rank) is not int or not 0 <= rank < world:
+            raise ValueError("Qwen-Image-Edit rank outside the local GPU group")
+        if (group is None) != (world == 1):
+            raise ValueError("a control group is required exactly for CFG parallelism")
+        if group is not None and (dist.get_rank(group), dist.get_world_size(group)) != (rank, world):
+            raise ValueError("CFG placement does not match the control group")
+        device = self.devices[rank]
+        if storage is not None and (storage.rank, storage.world, storage.device) != (rank, world, device):
+            raise ValueError("Qwen-Image-Edit rank placement does not match CoreStorage")
+        return device
 
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, QwenImageEditParameters):
             raise TypeError("Qwen-Image-Edit PreparationConfig requires QwenImageEditParameters")
+
+        if self.parameters.tensor_parallel not in (None, len(self.devices)):
+            raise ValueError("tensor parallel size does not match CFG placement")
+        if self.parameters.guidance.cfg_parallel and self.dtype != torch.bfloat16:
+            raise ValueError("CFG prediction exchange requires BF16")
 
 
 @torch.no_grad()
@@ -782,6 +809,7 @@ def prepare_from_modules(
     served_model_name: str = RECIPE.served_model_name,
     core_storage: Any = None,
     scheduler_config: Mapping[str, Any] | None = None,
+    exchange: PredictionGather | None = None,
     text_buckets: tuple[int, ...] = INPUT_TEXT_BUCKETS,
     patch_capacities: tuple[int, ...] = VISION_PATCH_CAPACITIES,
     features_per_request: int = VISION_FEATURES_PER_REQUEST,
@@ -796,6 +824,10 @@ def prepare_from_modules(
     """Capture Qwen-Image-Edit `VISION`, `ENCODE`, `DENOISE`, and `DECODE` graphs over shared weights."""
     del progress
     params = config.parameters
+    if params.guidance.cfg_parallel != (exchange is not None):
+        raise ValueError("CFG placement and prediction exchange must agree")
+    rank = config.devices.index(config.device)
+    branch = None if exchange is None else CFGBranch(rank, exchange)
     torch_device = torch.device("cuda", config.device)
     torch.cuda.set_device(torch_device)
 
@@ -958,6 +990,7 @@ def prepare_from_modules(
             base_shift=base_shift,
             max_shift=max_shift,
             shift_terminal=shift_terminal,
+            branch=branch,
         ).to(torch_device).eval()
         for patch_tokens, group in resolutions_by_patches.items()
     }
@@ -1072,6 +1105,14 @@ def prepare_from_modules(
     )
 
     def _seed_for_graph(graph_name: str) -> None:
+        if exchange is not None:
+            exchange.barrier(f"warmup {graph_name}")
+            with torch.cuda.stream(stream):
+                _seed_inputs(graph_name)
+        else:
+            _seed_inputs(graph_name)
+
+    def _seed_inputs(graph_name: str) -> None:
         sig = signatures[graph_name]
         buffers.frame_index.fill_(0)
         buffers.submission_sequence.fill_(1)
@@ -1132,6 +1173,14 @@ def prepare_from_modules(
     stream = torch.cuda.Stream(device=torch_device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
     graphs: dict[str, torch.cuda.CUDAGraph] = {}
+    if exchange is not None:
+        stream.wait_stream(torch.cuda.current_stream())
+        # Warm the complete collective catalog before any graph retains a transport slot.
+        with torch.cuda.stream(stream):
+            for name, forward in forwards.items():
+                _seed_for_graph(name)
+                forward()
+        stream.synchronize()
 
     effective_retain = bool(config.retain_graphs or core_storage is not None)
     with torch.no_grad(), torch.cuda.device(torch_device):
@@ -1143,7 +1192,8 @@ def prepare_from_modules(
             stream.synchronize()
 
             graph = capture_graph(retain_graphs=effective_retain)
-            with torch.cuda.graph(graph, pool=graph_pool, stream=stream):
+            capture = nullcontext() if exchange is None else exchange.capture(name)
+            with capture as tracker, torch.cuda.graph(graph, pool=graph_pool, stream=stream):
                 forward_mod()
 
             if core_storage is not None:
@@ -1161,6 +1211,8 @@ def prepare_from_modules(
                 )
             elif effective_retain:
                 instantiate_graph(graph)
+            if tracker is not None and tracker["min_compute_sms"]:
+                graph._flare_min_compute_sms = tracker["min_compute_sms"]
             graphs[name] = graph
 
         # Reset mutable device state cleanly after warmup & capture.
@@ -1255,8 +1307,8 @@ def prepare_from_modules(
 
     free_bytes, total_bytes = torch.cuda.mem_get_info(torch_device)
     memory_report = {
-        "rank": 0,
-        "world_size": 1,
+        "rank": rank,
+        "world_size": len(config.devices),
         "device": config.device,
         "pages": 0,
         "page_tokens": 0,
@@ -1279,12 +1331,17 @@ def prepare_from_modules(
         "headroom_bytes": config.headroom_bytes,
     }
 
-    session = DiffusionSession()
+    session = DiffusionSession() if exchange is None else exchange.session
     session.freeze()
     rebuild_weights = declare_qwen_image_edit_weights(visual, language_model, transformer, vae)
 
+    if exchange is not None:
+        for _, _, tensor, _, _ in declared_views(rebuild_weights):
+            annotate_partition(tensor, Replicated())
+
     return PreparedModel(
         device=config.device,
+        close_resources=() if exchange is None else (exchange.runtime,),
         graphs=graphs,
         buffers=buffer_dict,
         signatures=signatures,
@@ -1317,12 +1374,15 @@ def prepare(
     snapshot: str | Path,
     config: PreparationConfig,
     *,
+    rank: int = 0,
+    group=None,
     progress: Any = None,
     core_storage: Any = None,
     model_id: str = "Qwen/Qwen-Image-Edit-2509",
     served_model_name: str = RECIPE.served_model_name,
 ) -> PreparedModel:
     """Load `Qwen/Qwen-Image-Edit-2509` from `snapshot` and prepare its captured CUDA graphs."""
+    config = replace(config, device=config.rank_device(rank, group, core_storage))
     snapshot_path = Path(snapshot)
     scheduler_config: dict[str, Any] | None = None
     sched_cfg_path = snapshot_path / "scheduler" / "scheduler_config.json"
@@ -1356,16 +1416,32 @@ def prepare(
     if not (model_config_dir / "config.json").is_file():
         model_config_dir = processor_dir
 
-    return prepare_from_modules(
-        text_encoder=text_encoder,
-        transformer=transformer,
-        vae=vae,
-        processor_dir=processor_dir,
-        model_config_dir=model_config_dir,
-        config=config,
-        model_id=model_id,
-        served_model_name=served_model_name,
-        core_storage=core_storage,
-        scheduler_config=scheduler_config,
-        progress=progress,
-    )
+    with ExitStack() as owners:
+        exchange = None
+        if group is not None:
+            from b12x.preparation import autotune_effort
+            from ignition.preparation.graphs import capture_capabilities
+
+            torch.cuda.set_device(config.device)
+            owners.enter_context(autotune_effort(config.autotune_effort))
+            owners.enter_context(capture_capabilities(((12, 0),)))
+        with ExitStack() as transport:
+            if group is not None:
+                exchange = PredictionGather(config, group, core_storage, transport)
+            prepared = prepare_from_modules(
+                text_encoder=text_encoder,
+                transformer=transformer,
+                vae=vae,
+                processor_dir=processor_dir,
+                model_config_dir=model_config_dir,
+                config=config,
+                model_id=model_id,
+                served_model_name=served_model_name,
+                core_storage=core_storage,
+                scheduler_config=scheduler_config,
+                exchange=exchange,
+                progress=progress,
+            )
+            # PreparedModel closes the session and channel after graph reset, before CoreStorage.
+            transport.pop_all()
+            return prepared

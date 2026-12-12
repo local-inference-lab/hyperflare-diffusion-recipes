@@ -36,6 +36,7 @@ synchronization:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import math
 
@@ -1064,6 +1065,18 @@ class QwenEditTextEncoder(nn.Module):
         return cond_emb, cond_eff.reshape(1, 1), uncond_emb, uncond_eff.reshape(1, 1)
 
 
+@dataclass(frozen=True)
+class CFGBranch:
+    """Static branch ownership and rank-ordered prediction exchange for a captured step."""
+
+    rank: int
+    gather: Callable[[torch.Tensor], torch.Tensor]
+
+    def __post_init__(self) -> None:
+        if type(self.rank) is not int or self.rank not in (0, 1):
+            raise ValueError("CFG branch rank must be 0 or 1")
+
+
 class QwenEditDenoiser(nn.Module):
     """CUDA-graph-safe `QwenImageTransformer2DModel` step with FlashAttention (`varlen_attn_out`) + True CFG.
 
@@ -1088,8 +1101,10 @@ class QwenEditDenoiser(nn.Module):
         base_shift: float = 0.5,
         max_shift: float = 0.9,
         shift_terminal: float = 0.02,
+        branch: CFGBranch | None = None,
     ) -> None:
         super().__init__()
+        self.branch = branch
         if not resolutions:
             raise ValueError("QwenEditDenoiser requires at least one resolution")
         self.resolutions = tuple((int(w), int(h)) for w, h in resolutions)
@@ -1315,14 +1330,16 @@ class QwenEditDenoiser(nn.Module):
     def _run_transformer_single(
         self,
         latent_input: torch.Tensor,
-        prompt_embeds: torch.Tensor,
+        prompt_embeds: torch.Tensor | None,
         txt_len: torch.Tensor,
         n_ref_act: torch.Tensor,
         timestep: torch.Tensor,
         img_freqs: torch.Tensor,
         txt_freqs: torch.Tensor,
-    ) -> torch.Tensor:
-        """Run 60-layer `QwenImageTransformer2DModel` (`B=1`) using compact FlashAttention."""
+    ) -> torch.Tensor | None:
+        """Run the local DiT branch. A remote prompt has no operations in this graph."""
+        if prompt_embeds is None:
+            return None
         dit = self.transformer
         hidden_states = dit.img_in(latent_input)
         encoder_hidden_states = dit.txt_in(dit.txt_norm(prompt_embeds))
@@ -1453,12 +1470,21 @@ class QwenEditDenoiser(nn.Module):
         model_dtype = cond_prompt_embeds.dtype
         latent_input = torch.cat((latents.to(dtype=model_dtype), ref_latents.to(dtype=model_dtype)), dim=1)
 
+        if self.branch is not None:
+            if self.branch.rank == 0:
+                uncond_prompt_embeds = None
+            else:
+                cond_prompt_embeds = None
         cond_pred = self._run_transformer_single(
             latent_input, cond_prompt_embeds, cond_text_length, n_ref_act, timestep, img_freqs, txt_freqs
         )
         uncond_pred = self._run_transformer_single(
             latent_input, uncond_prompt_embeds, uncond_text_length, n_ref_act, timestep, img_freqs, txt_freqs
         )
+
+        if self.branch is not None:
+            local = cond_pred if self.branch.rank == 0 else uncond_pred
+            cond_pred, uncond_pred = self.branch.gather(local).chunk(2, dim=0)
 
         cfg = true_cfg_scale.to(torch.float32).reshape(1, 1, 1)
         cond_f32 = cond_pred.to(torch.float32)
