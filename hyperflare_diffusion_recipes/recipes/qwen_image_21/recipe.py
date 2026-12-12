@@ -48,6 +48,8 @@ TEXT_BUCKET_MULTIPLE = 64
 DEFAULT_MAX_TEXT_TOKENS = 256
 MAX_TEXT_TOKENS = 512
 DEFAULT_DROP_IDX = 14
+DEFAULT_QUANTIZATION = "bf16"
+QUANTIZATION_CHOICES: tuple[str, ...] = ("bf16", "mxfp8")
 
 QWEN_IMAGE_21_SYSTEM_PROMPT = "Comprehend and analyze the provided prompt."
 # Inline T2I chat template matching QwenImage21Pipeline.prompt_template_t2i when Helios
@@ -132,6 +134,19 @@ class QwenImage21Parameters(RecipeParameters):
         status_label=lambda v: f"max text tokens {v}",
     )
     # QwenImage21Pipeline formats T2I prompts with the system/user/assistant ChatML template.
+    quantization: str = param(
+        DEFAULT_QUANTIZATION,
+        flag="--quantization",
+        group="diffusion options",
+        metavar="MODE",
+        choices=QUANTIZATION_CHOICES,
+        manifest_key="quantization",
+        dict_key="quantization",
+        scope=ParameterScope.COMBINE,
+        repro_always=True,
+        help="transformer block linear weight format: bf16 (default) or mxfp8",
+        status_label=lambda v: f"quantization {v}",
+    )
     prompt_encoder: str = param(
         PROMPT_ENCODER_JINJA,
         cli=False,
@@ -142,6 +157,10 @@ class QwenImage21Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.quantization not in QUANTIZATION_CHOICES:
+            raise UsageError(
+                f"qwen-image-2.1 quantization must be one of {QUANTIZATION_CHOICES}, got {self.quantization!r}"
+            )
         if self.prompt_encoder != PROMPT_ENCODER_JINJA:
             raise UsageError(
                 f"qwen-image-2.1 requires prompt_encoder={PROMPT_ENCODER_JINJA!r}, got {self.prompt_encoder!r}"
