@@ -54,6 +54,11 @@ Run the CPU test suite:
 CUDA_VISIBLE_DEVICES="" .venv/bin/python -m pytest tests/ -q
 ```
 
+Optional SageAttention dispatch (`hyperflare_diffusion_recipes.components.attention`)
+integrates directly with the upstream [`sageattention`](https://github.com/thu-ml/SageAttention)
+package for unmasked BF16/FP16 diffusion attention blocks and falls back to
+PyTorch SDPA when `sageattention` is not installed.
+
 GPU and native serving tests require a CUDA device, a `flare` binary on `PATH`
 (or set via `FLARE_BIN`), and the test opt-in environment variables checked in
 each suite.
