@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Vanilla Diffusers ENCODE, DENOISE, and DECODE modules for MiniMax-H3-Image.
+"""Diffusers ENCODE, DENOISE, and DECODE modules for MiniMax-H3-Image.
 
 Each stage wraps upstream `transformers` and `diffusers>=0.43.0` models without
 custom FlashInfer kernels while remaining static-shape and CUDA-graph-safe:
@@ -19,10 +19,15 @@ custom FlashInfer kernels while remaining static-shape and CUDA-graph-safe:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from diffusers.models.autoencoders.autoencoder_kl_minimax_h3_image import AutoencoderKLMiniMaxH3Image
+import torch
+import torch.nn.functional as F
+from diffusers.models.autoencoders.autoencoder_kl_minimax_h3_image import (
+    AutoencoderKLMiniMaxH3Image,
+)
 from diffusers.models.transformers.transformer_minimax_h3_image import (
     MINIMAX_H3_MODALITY_NUM,
     MiniMaxH3ImageTransformer2DModel,
@@ -36,9 +41,7 @@ from diffusers.modular_pipelines.minimax_h3_image.modular_pipeline import (
     MINIMAX_H3_TEXT_TAG,
 )
 from ignition.preparation.rebuild_manifest import declare_module_buffers
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch import nn
 
 from hyperflare_diffusion_recipes.components.flow_matching import (
     IMAGENET_PIXEL_MEAN,
@@ -51,6 +54,7 @@ from hyperflare_diffusion_recipes.components.flow_matching import (
 from hyperflare_diffusion_recipes.recipes.minimax_h3_image.recipe import (
     CANVAS_MULTIPLE,
     TEXT_ENCODER_LAYER,
+    TP_SIZES,
     VAE_SPATIAL_COMPRESSION,
 )
 
@@ -191,6 +195,118 @@ class MiniMaxH3ImageTextEncoder(nn.Module):
         return hidden_states
 
 
+class ParallelLinear(nn.Linear):
+    """One local projection, with the same parameter names as the Diffusers linear."""
+
+    def __init__(
+        self,
+        linear: nn.Linear,
+        rank: int,
+        world_size: int,
+        *,
+        all_reduce: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        split_input: bool = False,
+        packed: bool = False,
+    ) -> None:
+        row = all_reduce is not None
+        super().__init__(
+            linear.in_features // world_size if row else linear.in_features,
+            linear.out_features if row else linear.out_features // world_size,
+            bias=linear.bias is not None,
+            device="meta",
+            dtype=linear.weight.dtype,
+        )
+        self.rank = rank
+        self.world_size = world_size
+        self.all_reduce = all_reduce
+        self.split_input = split_input
+        self.packed = packed
+        # Checkpoint loading routes directly into the local shape. For a loaded
+        # module, detach the shard from the full allocation, even for row slices.
+        if not linear.weight.is_meta:
+            for name, parameter in linear.named_parameters():
+                if row and name == "bias":
+                    self.bias = parameter
+                else:
+                    view = self.local_view(name, parameter.detach())
+                    local = view.clone(memory_format=torch.contiguous_format).view_as(getattr(self, name))
+                    setattr(self, name, nn.Parameter(local, requires_grad=False))
+
+    def local_view(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+        """Select a rank's checkpoint bytes without concatenating source tensors."""
+        if self.all_reduce is not None and name == "bias":
+            return tensor
+        axis = 0 if self.all_reduce is None else 1
+        expected = list(getattr(self, name).shape)
+        expected[axis] *= self.world_size
+        if tuple(tensor.shape) != tuple(expected):
+            raise ValueError(f"projection {name} shape mismatch: {tuple(tensor.shape)} != {tuple(expected)}")
+        if self.all_reduce is not None:
+            return tensor.narrow(1, self.rank * self.in_features, self.in_features)
+        if self.packed:
+            # Diffusers SwiGLU chunks [value | gate] after projection. Both
+            # halves must describe the same local intermediate channels.
+            width = self.out_features // 2
+            return tensor.unflatten(0, (2, -1)).narrow(1, self.rank * width, width)
+        return tensor.narrow(0, self.rank * self.out_features, self.out_features)
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if self.all_reduce is None:
+            return F.linear(input, self.weight, self.bias)
+        if self.split_input:
+            # AdaLN reads a replicated timestep, unlike attention and SwiGLU.
+            input = input.narrow(-1, self.rank * self.in_features, self.in_features)
+        result = self.all_reduce(F.linear(input, self.weight))
+        return result if self.bias is None else result + self.bias
+
+
+def shard_transformer(
+    transformer: MiniMaxH3ImageTransformer2DModel,
+    *,
+    rank: int,
+    world_size: int,
+    all_reduce: Callable[[torch.Tensor], torch.Tensor] | None,
+) -> None:
+    """Partition the shared DiT once, before building any resolution variants."""
+    if type(world_size) is not int or world_size not in TP_SIZES:
+        raise ValueError(f"MiniMax-H3-Image requires 1, 2 or 4 ranks, got {world_size}")
+    if type(rank) is not int or not 0 <= rank < world_size:
+        raise ValueError(f"rank {rank} is outside a group of size {world_size}")
+    if world_size == 1:
+        return
+    if not callable(all_reduce):
+        raise TypeError("multi-rank MiniMax-H3-Image requires a callable all-reduce")
+
+    blocks = (*transformer.token_refiner.refiner_blocks, *transformer.transformer_blocks)
+    for block in blocks:
+        attn = block.attn
+        if attn.fused_projections or isinstance(attn.to_q, ParallelLinear):
+            raise ValueError("MiniMax-H3-Image sharding requires unfused, unsharded attention")
+        if attn.heads % world_size:
+            raise ValueError(f"attention heads ({attn.heads}) must be divisible by {world_size}")
+        if block.ff.net[2].in_features % world_size:
+            raise ValueError(f"SwiGLU intermediate width must be divisible by {world_size}")
+    for block in transformer.transformer_blocks:
+        if block.adaln_proj.linear.in_features % world_size:
+            raise ValueError(f"AdaLN timestep width must be divisible by {world_size}")
+
+    for block in blocks:
+        attn = block.attn
+        attn.heads //= world_size
+        attn.inner_dim //= world_size
+        attn.to_q = ParallelLinear(attn.to_q, rank, world_size)
+        attn.to_k = ParallelLinear(attn.to_k, rank, world_size)
+        attn.to_v = ParallelLinear(attn.to_v, rank, world_size)
+        attn.to_out[0] = ParallelLinear(attn.to_out[0], rank, world_size, all_reduce=all_reduce)
+        ff = block.ff.net
+        ff[0].proj = ParallelLinear(ff[0].proj, rank, world_size, packed=True)
+        ff[2] = ParallelLinear(ff[2], rank, world_size, all_reduce=all_reduce)
+    for block in transformer.transformer_blocks:
+        block.adaln_proj.linear = ParallelLinear(
+            block.adaln_proj.linear, rank, world_size, all_reduce=all_reduce, split_input=True
+        )
+
+
 class MiniMaxH3ImageDenoiser(nn.Module):
     """Single-step CUDA-graph-safe MiniMax-H3-Image denoiser with stacked PDD heads.
 
@@ -211,15 +327,17 @@ class MiniMaxH3ImageDenoiser(nn.Module):
         resolutions: tuple[tuple[int, int], ...] | None = None,
         sample_sigmas: tuple[float, ...] = MINIMAX_H3_IMAGE_SAMPLE_SIGMAS,
         spatial_compression_ratio: int = VAE_SPATIAL_COMPRESSION,
+        pdd_heads: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
         patch_size = tuple(transformer.config.patch_size)
         multiple = spatial_compression_ratio * patch_size[2]
         if text_seq_len <= 0:
             raise ValueError(f"text_seq_len must be positive, got {text_seq_len}")
-        if len(transformer.pdd_proj_out) != len(sample_sigmas) - 1:
+        num_heads = len(transformer.pdd_proj_out) if pdd_heads is None else pdd_heads[0].shape[0]
+        if num_heads != len(sample_sigmas) - 1:
             raise ValueError(
-                f"transformer has {len(transformer.pdd_proj_out)} PDD heads, "
+                f"transformer has {num_heads} PDD heads, "
                 f"expected {len(sample_sigmas) - 1} for sample_sigmas"
             )
 
@@ -245,8 +363,12 @@ class MiniMaxH3ImageDenoiser(nn.Module):
         self.schedule = FixedSigmaSchedule(sigmas, timesteps, data_ward=True)
 
         # Stack the 6 FP32 PDD output heads so device `step_index` selects one head without Python branching.
-        pdd_weights = torch.stack([head.weight.detach() for head in transformer.pdd_proj_out], dim=0).contiguous()
-        pdd_biases = torch.stack([head.bias.detach() for head in transformer.pdd_proj_out], dim=0).contiguous()
+        if pdd_heads is None:
+            pdd_heads = (
+                torch.stack([head.weight.detach() for head in transformer.pdd_proj_out]),
+                torch.stack([head.bias.detach() for head in transformer.pdd_proj_out]),
+            )
+        pdd_weights, pdd_biases = pdd_heads
         self.register_buffer("pdd_weights", pdd_weights, persistent=False)
         self.register_buffer("pdd_biases", pdd_biases, persistent=False)
 
