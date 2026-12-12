@@ -12,6 +12,7 @@ Flare's native two-frame execution ABI (`PreparedExecution` / `PreparedModel`),
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import inspect
@@ -33,6 +34,7 @@ from ignition.preparation.frontend import (
     verified_text_asset,
 )
 from ignition.preparation.model import PreparedModel
+from ignition.preparation.rebuild_manifest import Replicated, annotate_partition, declared_views
 from ignition.preparation.runtime_core import (
     CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
     capture_graph,
@@ -43,6 +45,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 import torch
 import torch.nn as nn
 
+from hyperflare_diffusion_recipes.components.cfg_parallel import PredictionGather
 from hyperflare_diffusion_recipes.components.philox import PhiloxGaussianNoise
 from hyperflare_diffusion_recipes.components.state_layout import (
     DiffusionStateArena,
@@ -403,9 +406,11 @@ class _EncodeGraphForward(nn.Module):
         token_capacity: int,
         max_text_tokens: int,
         prompt_dtype: torch.dtype,
+        fixed_prompt_ids: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
         self.encoder = encoder
+        self.register_buffer("fixed_prompt_ids", fixed_prompt_ids, persistent=False)
         self.exec_buffers = buffers
         self.token_capacity = token_capacity
         self.max_text_tokens = max_text_tokens
@@ -429,10 +434,15 @@ class _EncodeGraphForward(nn.Module):
         state_rows, _, active_i32 = _resolve_active_state_rows(
             self.exec_buffers, batch_capacity=1, row_indices=self.row_indices
         )
-        text_length = self.exec_buffers.query_lengths[:1].clamp(1, self.token_capacity).reshape(1, 1).to(torch.int32)
-        raw_ids = self.exec_buffers.token_ids[: self.token_capacity].to(torch.long)
-        valid_tokens = self.token_positions < text_length.reshape(1)
-        input_ids = torch.where(valid_tokens, raw_ids, self.zero_token).unsqueeze(0)
+        if self.fixed_prompt_ids is None:
+            text_length = self.exec_buffers.query_lengths[:1].clamp(1, self.token_capacity).reshape(1, 1).to(torch.int32)
+            raw_ids = self.exec_buffers.token_ids[: self.token_capacity].to(torch.long)
+            valid_tokens = self.token_positions < text_length.reshape(1)
+            input_ids = torch.where(valid_tokens, raw_ids, self.zero_token).unsqueeze(0)
+        else:
+            # The branch caches its own length but acknowledges the submitted prompt on both ranks.
+            input_ids = self.fixed_prompt_ids.reshape(1, -1)
+            text_length = self.exec_buffers.query_lengths.new_full((1, 1), input_ids.shape[1])
         if self._accepts_text_length:
             encoded = self.encoder(input_ids, text_length=text_length.reshape(1)).to(dtype=self.prompt_dtype)
         else:
@@ -482,9 +492,11 @@ class _DenoiseGraphForward(nn.Module):
         max_text_tokens: int,
         text_embed_dim: int,
         prompt_dtype: torch.dtype,
+        parameters: Mapping[str, torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
         self.denoiser = denoiser
+        self.parameter_rows = {name: tensor[:1] for name, tensor in (parameters or {}).items()}
         self.exec_buffers = buffers
         self.patch_tokens = patch_tokens
         self.patch_dim = patch_dim
@@ -534,6 +546,7 @@ class _DenoiseGraphForward(nn.Module):
             prompt_embeds,
             step_index,
             **denoise_kwargs,
+            **self.parameter_rows,
         )
 
         next_step = (step_index + 1).reshape(1, 1).to(torch.int32)
@@ -713,6 +726,9 @@ def prepare_diffusion_model(
     prompt_shape: tuple[int, ...] | None = None,
     zero_ranges_extra: Sequence[torch.Tensor] = (),
     rebuild_weights: Any = None,
+    fixed_prompt_ids: Sequence[int] | None = None,
+    denoise_parameters: Sequence[dict[str, Any]] = (),
+    exchange: PredictionGather | None = None,
 ) -> PreparedModel:
     """Capture `ENCODE`, `DENOISE`, and `DECODE` CUDA graphs and assemble a `PreparedModel`.
 
@@ -773,6 +789,11 @@ def prepare_diffusion_model(
 
     forwards: dict[str, nn.Module] = {}
     signatures: dict[str, GraphSignature] = {}
+    fixed_ids = None if fixed_prompt_ids is None else torch.tensor(fixed_prompt_ids, device=torch_device, dtype=torch.long)
+    parameter_buffers = {
+        p["name"]: torch.full((buffers.slots,), p["default_value"], device=torch_device, dtype=torch.float32)
+        for p in denoise_parameters
+    }
 
     for bucket in resolved_buckets:
         name = f"encode_b1_t{bucket}"
@@ -782,6 +803,7 @@ def prepare_diffusion_model(
             token_capacity=bucket,
             max_text_tokens=max_text_tokens,
             prompt_dtype=prompt_dtype,
+            fixed_prompt_ids=fixed_ids,
         )
         signatures[name] = GraphSignature(
             kind="diffusion_encode",
@@ -800,12 +822,13 @@ def prepare_diffusion_model(
             max_text_tokens=max_text_tokens,
             text_embed_dim=text_embed_dim,
             prompt_dtype=prompt_dtype,
+            parameters=parameter_buffers,
         )
         signatures[name] = GraphSignature(
             kind="diffusion_denoise",
             batch_capacity=1,
             token_capacity=patch_tokens,
-            inputs=_DENOISE_INPUTS,
+            inputs=(*_DENOISE_INPUTS, *parameter_buffers),
         )
 
     decode_resolutions: dict[str, DiffusionResolutionSpec] = {}
@@ -836,6 +859,7 @@ def prepare_diffusion_model(
 
     # Register all uint8/integer execution and module buffers as numeric storage.
     buffer_dict = buffers.as_buffer_dict()
+    buffer_dict.update(parameter_buffers)
     register_numeric_buffers(
         [*buffer_dict.values(), buffers.arena.memory_capacity],
         core_storage=core_storage,
@@ -849,30 +873,40 @@ def prepare_diffusion_model(
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
     graphs: dict[str, torch.cuda.CUDAGraph] = {}
 
-    with torch.no_grad(), torch.cuda.device(torch_device):
-        for name, forward_mod in forwards.items():
-            sig = signatures[name]
-            if sig.kind == "diffusion_decode":
-                sample_res = decode_resolutions[name]
-                sample_tok = resolved_buckets[0]
-            elif sig.kind == "diffusion_denoise":
-                sample_res = resolutions_by_patches[sig.token_capacity][0]
-                sample_tok = resolved_buckets[0]
-            else:
-                sample_res = resolutions[0]
-                sample_tok = sig.token_capacity
+    def seed(name: str) -> None:
+        sig = signatures[name]
+        if sig.kind == "diffusion_decode":
+            sample_res = decode_resolutions[name]
+        elif sig.kind == "diffusion_denoise":
+            sample_res = resolutions_by_patches[sig.token_capacity][0]
+        else:
+            sample_res = resolutions[0]
+        sample_tok = sig.token_capacity if sig.kind == "diffusion_encode" else resolved_buckets[0]
+        _seed_buffers_for_capture(buffers, resolution=sample_res, token_capacity=sample_tok, steps=default_steps)
 
-            _seed_buffers_for_capture(
-                buffers, resolution=sample_res, token_capacity=sample_tok, steps=default_steps
-            )
-            # Warm up on capture stream so cuBLAS/allocator caches settle before capture.
+    with torch.no_grad(), torch.cuda.device(torch_device):
+        stream.wait_stream(torch.cuda.current_stream())
+        if exchange is not None:
+            # Warm every collective shape before the first capture retains channel storage.
             with torch.cuda.stream(stream):
+                for name, forward_mod in forwards.items():
+                    exchange.barrier(f"warmup {name}")
+                    seed(name)
+                    forward_mod()
+            stream.synchronize()
+
+        for name, forward_mod in forwards.items():
+            if exchange is not None:
+                exchange.barrier(f"prime {name}")
+            with torch.cuda.stream(stream):
+                seed(name)
                 forward_mod()
                 forward_mod()
             stream.synchronize()
 
             graph = capture_graph(retain_graphs=retain_graphs)
-            with torch.cuda.graph(graph, pool=graph_pool, stream=stream):
+            capture = nullcontext() if exchange is None else exchange.capture(name)
+            with capture as tracker, torch.cuda.graph(graph, pool=graph_pool, stream=stream):
                 forward_mod()
 
             if core_storage is not None:
@@ -890,6 +924,8 @@ def prepare_diffusion_model(
                 )
             elif retain_graphs:
                 instantiate_graph(graph)
+            if tracker is not None and tracker["min_compute_sms"]:
+                graph._flare_min_compute_sms = tracker["min_compute_sms"]
             graphs[name] = graph
 
         # Reset mutable buffers to clean zero state after capture warmups.
@@ -901,7 +937,7 @@ def prepare_diffusion_model(
 
     diffusion_input_table = {
         "diffusion_encode": contract_lib.diffusion_inputs("diffusion_encode"),
-        "diffusion_denoise": contract_lib.diffusion_inputs("diffusion_denoise"),
+        "diffusion_denoise": contract_lib.diffusion_inputs("diffusion_denoise", core_parameters=denoise_parameters),
         "diffusion_decode": contract_lib.diffusion_inputs("diffusion_decode"),
     }
     continuation = contract_lib.state_view("state_pool", layout.row_bytes)
@@ -925,9 +961,12 @@ def prepare_diffusion_model(
         regions=(),
         graphs=graph_contract_list,
         frontend=contract_lib.diffusion_frontend(),
+        core_parameters=denoise_parameters,
         iteration_bounds=iter_bounds,
     )
     resolved_identity = identity or _snapshot_identity(model_id, resolutions, default_steps)
+    if exchange is not None:
+        resolved_identity = hashlib.sha256(f"{resolved_identity}:cfg-parallel".encode()).hexdigest()
     server_config = diffusion_server_config(
         model_id=model_id,
         identity=resolved_identity,
@@ -942,8 +981,8 @@ def prepare_diffusion_model(
 
     free_bytes, total_bytes = torch.cuda.mem_get_info(torch_device)
     memory_report = {
-        "rank": 0,
-        "world_size": 1,
+        "rank": 0 if exchange is None else exchange.rank,
+        "world_size": 1 if exchange is None else len(exchange.coordinator.ranks),
         "device": device,
         "pages": 0,
         "page_tokens": 0,
@@ -962,18 +1001,22 @@ def prepare_diffusion_model(
         "headroom_bytes": headroom_bytes,
     }
 
-    session = DiffusionSession()
+    session = DiffusionSession() if exchange is None else exchange.session
     session.freeze()
     export_zero = buffers.zero_ranges()
-    if zero_ranges_extra:
-        export_zero = export_zero + storage_ranges(list(zero_ranges_extra))
+    if zero_ranges_extra or parameter_buffers:
+        export_zero += storage_ranges([*zero_ranges_extra, *parameter_buffers.values()])
     resolved_rebuild_weights = (
         rebuild_weights(encode_module, denoise_modules, decode_modules)
         if callable(rebuild_weights)
         else rebuild_weights
     )
+    if exchange is not None:
+        for _, _, tensor, _, _ in declared_views(resolved_rebuild_weights):
+            annotate_partition(tensor, Replicated())
     return PreparedModel(
         device=device,
+        close_resources=() if exchange is None else (exchange.runtime,),
         graphs=graphs,
         buffers=buffer_dict,
         signatures=signatures,

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Qwen-Image-2.1 single-GPU text-to-image recipe declaration.
+"""Qwen-Image-2.1 text-to-image recipe declaration.
 
 Imports no GPU, PyTorch, or Diffusers modules so CLI help, resolution, and
 memory planning run offline without a CUDA runtime.
@@ -9,12 +9,13 @@ memory planning run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, param
+from ignition.parameters import ParameterContext, ParameterGroup, ParameterScope, RecipeParameters, param
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
@@ -90,9 +91,67 @@ _DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
 )
 
 
+_RANK_COSTS = RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30)
+_TURBO_RANKS = MappingProxyType({1: _RANK_COSTS})
+
+
+@dataclass(frozen=True)
+class CFGParallelParameters(ParameterGroup):
+    """Each local rank owns one prompt prefix and a full copy of the weights."""
+
+    cfg_parallel: bool = param(
+        False,
+        flag="--cfg-parallel",
+        group="diffusion options",
+        scope=ParameterScope.DEPLOYMENT,
+        help="split Qwen-Image-2.1 conditional and empty-prompt predictions across two local SM120 GPUs",
+    )
+
+    @property
+    def ranks(self) -> int:
+        return 2 if self.cfg_parallel else 1
+
+    def filter_world_sizes(self, world_sizes, context):
+        return tuple(size for size in world_sizes if size == self.ranks)
+
+    def validate(self, context: ParameterContext) -> None:
+        if type(self.cfg_parallel) is not bool:
+            raise UsageError("cfg_parallel must be a boolean")
+        if context.world_size is not None and context.world_size != self.ranks:
+            raise UsageError("Qwen-Image-2.1 requires one GPU by default or two GPUs with --cfg-parallel")
+        if not self.cfg_parallel:
+            return
+        if context.checkpoint is not None and context.checkpoint.ranks is not None and 2 not in context.checkpoint.ranks:
+            raise UsageError(f"{context.checkpoint.alias} does not support --cfg-parallel")
+        if context.world_size is not None and any(g.capability != (12, 0) for g in context.gpus):
+            raise UsageError("--cfg-parallel requires two SM120 GPUs")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        # Undo the planner's division: only the predictions are partitioned.
+        return weights_bytes * (context.world_size or 1)
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        if not self.cfg_parallel:
+            return costs
+        params = context.root
+        patches = max(r.area for r in params.resolutions.parsed()) // VAE_SPATIAL_COMPRESSION**2
+        row_bytes = estimate_diffusion_state_row_bytes(
+            prompt_shape=(params.max_text_tokens, NUM_TRANSFORMER_LAYERS, 2, NUM_ATTENTION_HEADS, ATTENTION_HEAD_DIM),
+            latent_shape=(patches, LATENT_CHANNELS),
+        )
+        # Two PCIe staging slots, gathered BF16 predictions, guidance arithmetic and channel metadata.
+        exchange_bytes = patches * LATENT_CHANNELS * 32 + (2 << 20)
+        return replace(costs, state_row_bytes=row_bytes, graph_bytes=costs.graph_bytes + exchange_bytes)
+
+    def manifest_parameters(self, context: ParameterContext):
+        return super().manifest_parameters(context) if self.cfg_parallel else []
+
+
 @dataclass(frozen=True)
 class QwenImage21Parameters(RecipeParameters):
-    """Preparation parameters for single-GPU Qwen-Image-2.1 text-to-image serving."""
+    """Preparation parameters for Qwen-Image-2.1 text-to-image serving."""
+
+    guidance: CFGParallelParameters = CFGParallelParameters()
 
     resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
         catalog=DEFAULT_RESOLUTIONS,
@@ -146,6 +205,8 @@ class QwenImage21Parameters(RecipeParameters):
             raise UsageError(
                 f"qwen-image-2.1 requires prompt_encoder={PROMPT_ENCODER_JINJA!r}, got {self.prompt_encoder!r}"
             )
+        if self.multi_host or self.roce_ring or self.roce_chain:
+            raise UsageError("Qwen-Image-2.1 requires local GPUs")
 
 
 def prepare(
@@ -162,25 +223,28 @@ def prepare(
     """Prepare captured ENCODE, DENOISE, and DECODE graphs for Qwen-Image-2.1."""
     from .bootstrap import PreparationConfig, prepare as prepare_model
 
-    if plan.world_size != 1 or ranks is not None:
-        raise ValueError("Qwen-Image-2.1 preparation supports one local GPU")
+    if ranks is not None or plan.world_size != plan.parameters.guidance.ranks:
+        raise ValueError("Qwen-Image-2.1 local GPU count does not match CFG placement")
     kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs
     )
-    config = PreparationConfig(**kwargs)
-    return prepare_model(
-        snapshot,
-        config,
-        progress=progress,
-        core_storage=core_storage,
+    config = PreparationConfig(**kwargs, revision=plan.checkpoint.revision)
+    prepare_rank = partial(
+        prepare_model,
         model_id=plan.checkpoint.repository,
         served_model_name=plan.checkpoint.served_model_name or RECIPE.served_model_name,
     )
+    if plan.world_size == 2:
+        from ignition.preparation.rank_group import prepare_group
+
+        return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage)
+    return prepare_rank(snapshot, config, progress=progress, core_storage=core_storage)
 
 
 def usage(prepared):
-    """Report single-rank device memory usage after preparation."""
-    return (RankUsage(prepared.memory_report["pages"], prepared.memory_report["free_device_bytes"]),)
+    """Report available memory on each prepared device."""
+    report = prepared.memory_report
+    return tuple(RankUsage(r["pages"], r["free_device_bytes"]) for r in report.get("ranks", (report,)))
 
 
 RECIPE = Recipe(
@@ -198,6 +262,8 @@ RECIPE = Recipe(
             stored_bytes=_QWEN_IMAGE_21_STORED_BYTES,
             device_bytes=_QWEN_IMAGE_21_DEVICE_BYTES,
             served_model_name="Qwen-Image-2.1-Turbo",
+            ranks=_TURBO_RANKS,
+            plain_ranks=_TURBO_RANKS,
         ),
         Checkpoint(
             alias="qwen-image-2.1",
@@ -216,9 +282,5 @@ RECIPE = Recipe(
         max_concurrency_limit=16,
         prefill_chunk=DEFAULT_MAX_TEXT_TOKENS,
     ),
-    ranks=MappingProxyType(
-        {
-            1: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30),
-        }
-    ),
+    ranks=MappingProxyType({1: _RANK_COSTS, 2: _RANK_COSTS}),
 )

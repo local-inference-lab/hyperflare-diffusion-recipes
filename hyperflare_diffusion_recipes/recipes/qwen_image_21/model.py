@@ -28,7 +28,7 @@ synchronization, and cross-step transformer prefix KV caching:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -75,6 +75,19 @@ def compute_drop_idx(
     tokenizer = Tokenizer.from_file(str(tok_path))
     prefix_text = f"<|im_start|>system\n{system_prompt}<|im_end|>\n"
     return len(tokenizer.encode(prefix_text, add_special_tokens=False).ids)
+
+
+def unconditional_prompt_ids(tokenizer_dir: str | Path, *, drop_idx: int, max_tokens: int) -> list[int]:
+    """Match QwenImage21Pipeline's single-space substitution for an empty T2I prompt."""
+    tokenizer = Tokenizer.from_file(str(Path(tokenizer_dir) / "tokenizer.json"))
+    prompt = (
+        f"<|im_start|>system\n{QWEN_IMAGE_21_SYSTEM_PROMPT}<|im_end|>\n"
+        "<|im_start|>user\n <|im_end|>\n<|im_start|>assistant\n"
+    )
+    ids = tokenizer.encode(prompt, add_special_tokens=False).ids
+    if not drop_idx < len(ids) <= max_tokens:
+        raise ValueError("unconditional prompt must leave a nonempty prefix within the text capacity")
+    return ids
 
 
 def build_qwen_image_21_schedule(
@@ -410,8 +423,10 @@ class QwenImage21Denoiser(nn.Module):
         sample_sigmas: Sequence[float] | None = None,
         scheduler_config: Mapping[str, Any] | None = None,
         vae_spatial_compression: int = VAE_SPATIAL_COMPRESSION,
+        gather_predictions: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
+        self.gather_predictions = gather_predictions
         if not transformer.config.causal_condition:
             raise ValueError(
                 "QwenImage21Denoiser requires transformer.config.causal_condition=True"
@@ -726,8 +741,11 @@ class QwenImage21Denoiser(nn.Module):
         text_length: torch.Tensor | None = None,
         image_width: torch.Tensor | None = None,
         image_height: torch.Tensor | None = None,
+        true_cfg_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Predict noise-ward velocity for `step_index` and return FP32 Euler-updated latents."""
+        if (self.gather_predictions is None) != (true_cfg_scale is None):
+            raise ValueError("CFG requires both a prediction gather and true_cfg_scale")
         noise_pred = self.predict_velocity(
             latents,
             prefix_kv,
@@ -736,6 +754,12 @@ class QwenImage21Denoiser(nn.Module):
             image_width=image_width,
             image_height=image_height,
         )
+        if self.gather_predictions is not None:
+            cond, uncond = self.gather_predictions(noise_pred).chunk(2, dim=0)
+            # Match Diffusers' scalar multiplication and BF16 rounding before the FP32 Euler step.
+            scale = true_cfg_scale.reshape(1, 1, 1)
+            guided = uncond + ((cond - uncond) * scale).to(cond.dtype)
+            noise_pred = torch.where(scale > 1, guided, cond)
         return self.schedule.step(latents, noise_pred, step_index, out_dtype=torch.float32)
 
 

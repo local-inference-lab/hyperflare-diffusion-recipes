@@ -8,7 +8,7 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
 
 ## Recipes
 
-| Alias | Checkpoint | Modality | GPUs | Default steps |
+| Alias | Checkpoint | Modality | Default GPUs | Default steps |
 |---|---|---|---|---|
 | `cosmos3-super` | `nvidia/Cosmos3-Super` | Text + image → text + image (omni, MXFP8/BF16, CFG) | 1 | 35 (1–50) |
 | `cosmos3-super-t2i-4step` | `nvidia/Cosmos3-Super-Text2Image-4Step` | Text → text + image (omni, MXFP8/BF16) | 1 | 4 (fixed) |
@@ -47,6 +47,20 @@ Serve the exported core with the native `flare` binary from
 ```sh
 flare run CORE
 ```
+
+For Qwen-Image-2.1 (not Turbo), split classifier-free guidance across two
+local SM120 GPUs with:
+
+```sh
+ignition-diffusion export qwen-image-2.1 --gpus 0,1 --cfg-parallel
+```
+
+Each GPU must fit the full weights. Rank 0 caches the user prompt and rank 1
+caches an internal empty prompt. Both ranks gather the BF16 predictions before
+each Euler update. Set `core_parameters.true_cfg_scale` above 1 (up to 10) to
+apply guidance. The default of 1 selects the conditional prediction without
+guidance. Single-GPU exports use only the conditional pass. Two-GPU CUDA
+replay, image quality and serving performance require hardware qualification.
 
 Run the CPU test suite:
 

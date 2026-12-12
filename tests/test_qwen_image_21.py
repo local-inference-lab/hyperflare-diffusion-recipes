@@ -402,7 +402,7 @@ def test_recipe_declaration_parameters_and_planning():
     assert RECIPE.served_model_name == "Qwen-Image-2.1-Turbo"
     assert RECIPE.sampling_defaults is None
     assert RECIPE.page_tokens == 0
-    assert RECIPE.tensor_parallel == (1,)
+    assert RECIPE.parameters.filter_world_sizes(RECIPE.tensor_parallel, ParameterContext()) == (1,)
 
     by_alias = {ckpt.alias: ckpt for ckpt in RECIPE.checkpoints}
     assert set(by_alias) == {"qwen-image-2.1-turbo", "qwen-image-2.1"}
