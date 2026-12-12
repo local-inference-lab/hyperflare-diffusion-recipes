@@ -59,6 +59,11 @@ from hyperflare_diffusion_recipes.components.mxfp8 import (
     MXFP8WorkspacePool,
     quantize_module_linears_to_mxfp8,
 )
+from hyperflare_diffusion_recipes.components.nvfp4 import (
+    NVFP4Linear,
+    NVFP4WorkspacePool,
+    quantize_module_linears_to_nvfp4,
+)
 from hyperflare_diffusion_recipes.components.omni_text import (
     OmniTextPool,
     PreparedTextBatch,
@@ -103,6 +108,7 @@ from hyperflare_diffusion_recipes.recipes.cosmos3_t2i.recipe import (
     Cosmos3T2IParameters,
 )
 
+_STREAMING_QUANTIZATION_CHOICES: tuple[str, ...] = ("mxfp8", "nvfp4", "bf16")
 _COSMOS3_QUANTIZED_ATTN_PROJS = frozenset(
     {"to_q", "to_k", "to_v", "to_out", "add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"}
 )
@@ -305,23 +311,27 @@ def load_cosmos3_transformer_streaming(
     device: torch.device | str,
     dtype: torch.dtype = torch.bfloat16,
     quantization: str = DEFAULT_QUANTIZATION,
-    workspace_pool: MXFP8WorkspacePool | None = None,
+    workspace_pool: MXFP8WorkspacePool | NVFP4WorkspacePool | None = None,
     core_storage: Any = None,
 ) -> Cosmos3OmniTransformer:
-    """Stream `Cosmos3OmniTransformer` shards from CPU directly into single-GPU MXFP8 or BF16 storage.
+    """Stream `Cosmos3OmniTransformer` shards from CPU directly into single-GPU MXFP8, NVFP4, or BF16 storage.
 
     Constructs the module graph on the `meta` device, drops only audio (`audio_*`) and
     action (`action_*`) heads while keeping `norm` and `lm_head` for autoregressive text
     generation, then streams safetensors shards one tensor at a time. When
-    `quantization == "mxfp8"`, every decoder-layer understanding and generation attention/MLP
-    `nn.Linear` is replaced immediately with `MXFP8Linear` while `embed_tokens`, `norm`,
-    `lm_head`, `proj_in`, `proj_out`, and `norm_moe_gen` remain BF16 and `time_embedder`
-    remains FP32.
+    `quantization in ("mxfp8", "nvfp4")`, every decoder-layer understanding and generation
+    attention/MLP `nn.Linear` is replaced immediately with `MXFP8Linear` or `NVFP4Linear`
+    while `embed_tokens`, `norm`, `lm_head`, `proj_in`, `proj_out`, and `norm_moe_gen`
+    remain BF16 and `time_embedder` remains FP32.
     """
-    if quantization not in QUANTIZATION_CHOICES:
-        raise ValueError(f"unsupported quantization {quantization!r}; expected one of {QUANTIZATION_CHOICES}")
-    if quantization == "mxfp8" and workspace_pool is None:
-        raise ValueError("load_cosmos3_transformer_streaming requires workspace_pool when quantization='mxfp8'")
+    if quantization not in _STREAMING_QUANTIZATION_CHOICES:
+        raise ValueError(
+            f"unsupported quantization {quantization!r}; expected one of {_STREAMING_QUANTIZATION_CHOICES}"
+        )
+    if quantization in ("mxfp8", "nvfp4") and workspace_pool is None:
+        raise ValueError(
+            f"load_cosmos3_transformer_streaming requires workspace_pool when quantization={quantization!r}"
+        )
 
     directory = Path(transformer_dir)
     config_path = directory / "config.json"
@@ -355,7 +365,7 @@ def load_cosmos3_transformer_streaming(
                 else:
                     module_path, attr_name = "", key
 
-                if quantization == "mxfp8" and is_cosmos3_quantized_linear_name(module_path):
+                if quantization in ("mxfp8", "nvfp4") and is_cosmos3_quantized_linear_name(module_path):
                     parent_path, _, linear_attr = module_path.rpartition(".")
                     parent_mod = transformer.get_submodule(parent_path) if parent_path else transformer
                     target_mod = getattr(parent_mod, linear_attr)
@@ -371,7 +381,8 @@ def load_cosmos3_transformer_streaming(
                                 f"shape mismatch for {key!r}: checkpoint has {tuple(cpu_tensor.shape)}, "
                                 f"model expects {tuple(target_mod.weight.shape)}"
                             )
-                        quantized = MXFP8Linear.from_bf16_tensor(
+                        quant_cls = NVFP4Linear if quantization == "nvfp4" else MXFP8Linear
+                        quantized = quant_cls.from_bf16_tensor(
                             cpu_tensor,
                             bias=None,
                             workspace_pool=workspace_pool,
@@ -389,7 +400,7 @@ def load_cosmos3_transformer_streaming(
                             cpu_tensor, device=torch_device, dtype=torch.bfloat16, core_storage=core_storage
                         )
                         del cpu_tensor
-                        if isinstance(target_mod, MXFP8Linear):
+                        if isinstance(target_mod, (MXFP8Linear, NVFP4Linear)):
                             target_mod.bias = nn.Parameter(bias_tensor, requires_grad=False)
                         else:
                             pending_biases[module_path] = bias_tensor
@@ -536,7 +547,7 @@ def _module_tensor_bytes(module: nn.Module) -> int:
     for b in module.buffers():
         add(b)
     for sub in module.modules():
-        if isinstance(sub, MXFP8Linear):
+        if isinstance(sub, (MXFP8Linear, NVFP4Linear)):
             for t in sub.numeric_tensors():
                 if t is not sub.workspace_pool.buffer:
                     add(t)
@@ -558,7 +569,7 @@ def _estimate_decode_weight_bytes(transformer: Cosmos3OmniTransformer) -> int:
                     seen.add(ptr)
                     total += int(storage.nbytes())
         for sub in mod.modules():
-            if isinstance(sub, MXFP8Linear):
+            if isinstance(sub, (MXFP8Linear, NVFP4Linear)):
                 for t in sub.numeric_tensors():
                     if t is not sub.workspace_pool.buffer and t.numel() > 0:
                         storage = t.untyped_storage()
@@ -1001,7 +1012,7 @@ def prepare_from_modules(
     served_model_name: str = RECIPE.served_model_name,
     core_storage: Any = None,
     text_buckets: tuple[int, ...] | None = None,
-    workspace_pool: MXFP8WorkspacePool | None = None,
+    workspace_pool: MXFP8WorkspacePool | NVFP4WorkspacePool | None = None,
     progress: Any = None,
 ) -> PreparedModel:
     """Capture unified autoregressive text and diffusion image CUDA graphs sharing one set of weights."""
@@ -1038,7 +1049,7 @@ def prepare_from_modules(
     max_patch_tokens = max(spec.patch_tokens for spec in resolutions)
     max_gemm_tokens = max(max_text_tokens, config.prefill_chunk_size, slots, max_patch_tokens)
 
-    if params.quantization == "mxfp8":
+    if params.quantization in ("mxfp8", "nvfp4"):
         if workspace_pool is None:
             initial_bytes = _workspace_initial_bytes(
                 hidden_size=hidden_size,
@@ -1047,17 +1058,30 @@ def prepare_from_modules(
                 head_dim=head_dim,
                 max_tokens=max_gemm_tokens,
             )
-            workspace_pool = MXFP8WorkspacePool(
-                torch_device,
-                initial_bytes=initial_bytes,
-                core_storage=core_storage,
-            )
-            quantize_module_linears_to_mxfp8(
-                transformer,
-                workspace_pool=workspace_pool,
-                predicate=lambda name, _mod: is_cosmos3_quantized_linear_name(name),
-                core_storage=core_storage,
-            )
+            if params.quantization == "nvfp4":
+                workspace_pool = NVFP4WorkspacePool(
+                    torch_device,
+                    initial_bytes=initial_bytes,
+                    core_storage=core_storage,
+                )
+                quantize_module_linears_to_nvfp4(
+                    transformer,
+                    workspace_pool=workspace_pool,
+                    predicate=lambda name, _mod: is_cosmos3_quantized_linear_name(name),
+                    core_storage=core_storage,
+                )
+            else:
+                workspace_pool = MXFP8WorkspacePool(
+                    torch_device,
+                    initial_bytes=initial_bytes,
+                    core_storage=core_storage,
+                )
+                quantize_module_linears_to_mxfp8(
+                    transformer,
+                    workspace_pool=workspace_pool,
+                    predicate=lambda name, _mod: is_cosmos3_quantized_linear_name(name),
+                    core_storage=core_storage,
+                )
         initial_ws_ptr = workspace_pool.buffer.untyped_storage().data_ptr()
     else:
         initial_ws_ptr = None
@@ -1499,7 +1523,7 @@ def prepare_from_modules(
 
     if workspace_pool is not None and workspace_pool.buffer.untyped_storage().data_ptr() != initial_ws_ptr:
         raise RuntimeError(
-            "MXFP8 workspace buffer reallocated during warmup; increase initial workspace sizing "
+            f"{params.quantization.upper()} workspace buffer reallocated during warmup; increase initial workspace sizing "
             f"to at least {workspace_pool.nbytes} bytes so export_zero_ranges covers the active buffer"
         )
 
@@ -1720,8 +1744,8 @@ def prepare(
         max(spec.patch_tokens for spec in resolutions),
     )
 
-    workspace_pool: MXFP8WorkspacePool | None = None
-    if params.quantization == "mxfp8":
+    workspace_pool: MXFP8WorkspacePool | NVFP4WorkspacePool | None = None
+    if params.quantization in ("mxfp8", "nvfp4"):
         initial_bytes = _workspace_initial_bytes(
             hidden_size=int(transformer_cfg["hidden_size"]),
             intermediate_size=int(transformer_cfg["intermediate_size"]),
@@ -1729,7 +1753,8 @@ def prepare(
             head_dim=int(transformer_cfg["head_dim"]),
             max_tokens=max_tokens,
         )
-        workspace_pool = MXFP8WorkspacePool(
+        pool_cls = NVFP4WorkspacePool if params.quantization == "nvfp4" else MXFP8WorkspacePool
+        workspace_pool = pool_cls(
             torch_device,
             initial_bytes=initial_bytes,
             core_storage=core_storage,

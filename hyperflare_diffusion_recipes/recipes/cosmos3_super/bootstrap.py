@@ -76,6 +76,10 @@ from hyperflare_diffusion_recipes.components.mxfp8 import (
     MXFP8WorkspacePool,
     quantize_module_linears_to_mxfp8,
 )
+from hyperflare_diffusion_recipes.components.nvfp4 import (
+    NVFP4WorkspacePool,
+    quantize_module_linears_to_nvfp4,
+)
 from hyperflare_diffusion_recipes.components.omni_text import (
     OmniTextPool,
     PreparedTextBatch,
@@ -767,7 +771,7 @@ def prepare_from_modules(
     patch_capacities: tuple[int, ...] = VISION_PATCH_CAPACITIES,
     features_per_request: int = VISION_FEATURES_PER_REQUEST,
     max_images: int = VISION_MAX_IMAGES,
-    workspace_pool: MXFP8WorkspacePool | None = None,
+    workspace_pool: MXFP8WorkspacePool | NVFP4WorkspacePool | None = None,
     scheduler_sigma_min: float = DEFAULT_UNIPC_SIGMA_MIN,
     scheduler_sigma_max: float = DEFAULT_UNIPC_SIGMA_MAX,
     scheduler_num_train_timesteps: int = DEFAULT_NUM_TRAIN_TIMESTEPS,
@@ -827,7 +831,7 @@ def prepare_from_modules(
     max_patch_tokens = max(spec.patch_tokens for spec in resolutions)
     max_gemm_tokens = max(max_text_tokens, config.prefill_chunk_size, slots, max_patch_tokens)
 
-    if params.quantization == "mxfp8":
+    if params.quantization in ("mxfp8", "nvfp4"):
         if workspace_pool is None:
             initial_bytes = _workspace_initial_bytes(
                 hidden_size=hidden_size,
@@ -836,17 +840,30 @@ def prepare_from_modules(
                 head_dim=head_dim,
                 max_tokens=max_gemm_tokens,
             )
-            workspace_pool = MXFP8WorkspacePool(
-                torch_device,
-                initial_bytes=initial_bytes,
-                core_storage=core_storage,
-            )
-            quantize_module_linears_to_mxfp8(
-                transformer,
-                workspace_pool=workspace_pool,
-                predicate=lambda name, _mod: is_cosmos3_quantized_linear_name(name),
-                core_storage=core_storage,
-            )
+            if params.quantization == "nvfp4":
+                workspace_pool = NVFP4WorkspacePool(
+                    torch_device,
+                    initial_bytes=initial_bytes,
+                    core_storage=core_storage,
+                )
+                quantize_module_linears_to_nvfp4(
+                    transformer,
+                    workspace_pool=workspace_pool,
+                    predicate=lambda name, _mod: is_cosmos3_quantized_linear_name(name),
+                    core_storage=core_storage,
+                )
+            else:
+                workspace_pool = MXFP8WorkspacePool(
+                    torch_device,
+                    initial_bytes=initial_bytes,
+                    core_storage=core_storage,
+                )
+                quantize_module_linears_to_mxfp8(
+                    transformer,
+                    workspace_pool=workspace_pool,
+                    predicate=lambda name, _mod: is_cosmos3_quantized_linear_name(name),
+                    core_storage=core_storage,
+                )
         initial_ws_ptr = workspace_pool.buffer.untyped_storage().data_ptr()
     else:
         initial_ws_ptr = None
@@ -1402,7 +1419,7 @@ def prepare_from_modules(
 
     if workspace_pool is not None and workspace_pool.buffer.untyped_storage().data_ptr() != initial_ws_ptr:
         raise RuntimeError(
-            "MXFP8 workspace buffer reallocated during warmup; increase initial workspace sizing "
+            f"{params.quantization.upper()} workspace buffer reallocated during warmup; increase initial workspace sizing "
             f"to at least {workspace_pool.nbytes} bytes so export_zero_ranges covers the active buffer"
         )
 
@@ -1675,8 +1692,8 @@ def prepare(
         max(spec.patch_tokens for spec in resolutions),
     )
 
-    workspace_pool: MXFP8WorkspacePool | None = None
-    if params.quantization == "mxfp8":
+    workspace_pool: MXFP8WorkspacePool | NVFP4WorkspacePool | None = None
+    if params.quantization in ("mxfp8", "nvfp4"):
         initial_bytes = _workspace_initial_bytes(
             hidden_size=int(transformer_cfg["hidden_size"]),
             intermediate_size=int(transformer_cfg["intermediate_size"]),
@@ -1684,7 +1701,8 @@ def prepare(
             head_dim=int(transformer_cfg["head_dim"]),
             max_tokens=max_tokens,
         )
-        workspace_pool = MXFP8WorkspacePool(
+        pool_cls = NVFP4WorkspacePool if params.quantization == "nvfp4" else MXFP8WorkspacePool
+        workspace_pool = pool_cls(
             torch_device,
             initial_bytes=initial_bytes,
             core_storage=core_storage,

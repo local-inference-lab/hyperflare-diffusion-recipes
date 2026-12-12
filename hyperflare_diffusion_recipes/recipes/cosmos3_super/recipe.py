@@ -54,7 +54,7 @@ DEFAULT_MAX_TEXT_TOKENS = 1280
 MAX_TEXT_TOKENS = 2048
 TEXT_TOKEN_MULTIPLE = 32
 DEFAULT_QUANTIZATION = "mxfp8"
-QUANTIZATION_CHOICES: tuple[str, ...] = ("mxfp8", "bf16")
+QUANTIZATION_CHOICES: tuple[str, ...] = ("mxfp8", "nvfp4", "bf16")
 
 VISION_PATCH_CAPACITIES: tuple[int, ...] = (256, 1024, 4096, 16384)
 VISION_FEATURES_PER_REQUEST = 4096
@@ -78,6 +78,9 @@ _COSMOS3_SUPER_STORED_BYTES = 130_639_603_368
 # + BF16 Qwen3-VL vision encoder (~1.11 GiB) + fixed 3-row CFG diffusion_state_pool (~1.88 GiB at 1280 text tokens)
 # + MXFP8 workspace (~100 MiB). Vision feature slots and staging are accounted on RankCosts.
 _COSMOS3_SUPER_DEVICE_BYTES = 72_250_000_000
+# NVFP4 (0.5625 B/param incl. E4M3 1/16 scales) shrinks the 64-layer linear weights
+# from ~59.94 GiB (MXFP8) to ~33.72 GiB (~26.22 GiB resident VRAM savings).
+_COSMOS3_SUPER_NVFP4_SAVINGS_BYTES = 26_250_000_000
 
 # Understanding-pathway weights read per text decode token:
 # 64 layers MXFP8 understanding attention/MLP (~29.97 GiB) + BF16 lm_head (~1.45 GiB) + norms (~1 MiB).
@@ -169,7 +172,7 @@ class Cosmos3SuperParameters(RecipeParameters):
         dict_key="quantization",
         scope=ParameterScope.COMBINE,
         repro_always=True,
-        help="transformer layer linear weight format: mxfp8 (default) or bf16",
+        help="transformer layer linear weight format: mxfp8 (default), nvfp4, or bf16",
         status_label=lambda v: f"quantization {v}",
     )
     vision: VisionParameters = VisionParameters()
@@ -180,6 +183,12 @@ class Cosmos3SuperParameters(RecipeParameters):
         dict_key="prompt_encoder",
         scope=ParameterScope.COMBINE,
     )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        base = super().adjust_weights_bytes(weights_bytes, context)
+        if self.quantization == "nvfp4":
+            return max(0, base - _COSMOS3_SUPER_NVFP4_SAVINGS_BYTES)
+        return base
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
