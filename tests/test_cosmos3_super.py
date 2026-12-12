@@ -479,7 +479,7 @@ def test_cosmos3_super_parameters_planning_and_validation():
     assert RECIPE.served_model_name == "Cosmos3-Super"
     assert RECIPE.page_tokens == PAGE_TOKENS == 64
     assert RECIPE.context == DEFAULT_CONTEXT == 32768
-    assert RECIPE.tensor_parallel == (1,)
+    assert RECIPE.parameters.filter_world_sizes(RECIPE.tensor_parallel, ParameterContext()) == (1,)
     assert ckpt.alias == "cosmos3-super"
     assert ckpt.repository == "nvidia/Cosmos3-Super"
     assert ckpt.revision == "73d5746645961a0ec9607123a003bd9c1f8a0282"

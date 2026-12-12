@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Preparation bootstrap for single-GPU Cosmos3-Super (`text+image -> text+image`) omni cores.
+"""Preparation bootstrap for Cosmos3-Super (`text+image -> text+image`) omni cores.
 
-Prepares one unified single-GPU `PreparedModel` combining:
+Prepares one unified `PreparedModel` per rank combining:
 - Vision encoding graphs (`vision_p*`) running `Cosmos3VisionEncoder` (Qwen3-VL ViT +
   3 deepstack mergers) and publishing packed BF16 features into `VisionState.arena`.
 - Autoregressive multimodal text graphs (`init_b*`, `restore_b*`, `snapshot_b*`, `resume_b*`,
@@ -27,7 +27,8 @@ tensors declared via `declare_cosmos3_weights` so exported cores store weights u
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field, fields as dataclass_fields
+from contextlib import ExitStack
+from dataclasses import dataclass, field, fields as dataclass_fields, replace
 import hashlib
 import json
 from pathlib import Path
@@ -59,9 +60,10 @@ from ignition.preparation.frontend import (
 )
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.scratch import ScratchArena
-from ignition.preparation.tuning import RecordedPreparationSession
+from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from tokenizers import Tokenizer
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionModel
 
@@ -101,6 +103,7 @@ from hyperflare_diffusion_recipes.components.state_layout import (
     DiffusionStateLayout,
 )
 from hyperflare_diffusion_recipes.parameters import diffusion_text_buckets
+from hyperflare_diffusion_recipes.recipes.cosmos3_super.collectives import CFGBranch, PredictionGather
 from hyperflare_diffusion_recipes.recipes.cosmos3_super.model import (
     Cosmos3SuperDenoiser,
     Cosmos3TextDecoder,
@@ -118,6 +121,7 @@ from hyperflare_diffusion_recipes.recipes.cosmos3_super.recipe import (
     MIN_GUIDANCE_SCALE,
     MIN_STEPS,
     PAGE_TOKENS,
+    PATCH_LATENT_DIM,
     RECIPE,
     VAE_SPATIAL_COMPRESSION,
     VISION_FEATURES_PER_REQUEST,
@@ -575,23 +579,28 @@ class _SuperDiffusionDenoiseForward(nn.Module):
         )
 
         arena = self.diff_buffers.arena
-        cond_embeds = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
-        uncond_embeds = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
-        cond_len = torch.empty((1, 1), dtype=torch.int32, device=device)
-        uncond_len = torch.empty((1, 1), dtype=torch.int32, device=device)
-        cond_mrope_offset = torch.empty((1, 1), dtype=torch.int32, device=device)
-        uncond_mrope_offset = torch.empty((1, 1), dtype=torch.int32, device=device)
+        branch = self.denoiser.branch
+
+        def prefix(rank, kv_name, length_name, offset_name):
+            if branch is not None and branch.rank != rank:
+                return None, None, None
+            kv = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
+            length = torch.empty((1, 1), dtype=torch.int32, device=device)
+            offset = torch.empty_like(length)
+            arena.gather_region(kv_name, safe_state_rows, kv)
+            arena.gather_region(length_name, safe_state_rows, length)
+            arena.gather_region(offset_name, safe_state_rows, offset)
+            return kv, length.reshape(1), offset.reshape(1)
+
+        cond_embeds, cond_len, cond_mrope_offset = prefix(0, "prompt_embeds", "text_length", "cond_mrope_offset")
+        uncond_embeds, uncond_len, uncond_mrope_offset = prefix(
+            1, "uncond_prompt_embeds", "uncond_text_length", "uncond_mrope_offset"
+        )
         stored_latents = torch.empty((1, self.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
         stored_last_sample = torch.empty((1, self.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
         stored_m0 = torch.empty((1, self.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
         stored_m1 = torch.empty((1, self.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
 
-        arena.gather_region("prompt_embeds", safe_state_rows, cond_embeds)
-        arena.gather_region("text_length", safe_state_rows, cond_len)
-        arena.gather_region("uncond_prompt_embeds", safe_state_rows, uncond_embeds)
-        arena.gather_region("uncond_text_length", safe_state_rows, uncond_len)
-        arena.gather_region("cond_mrope_offset", safe_state_rows, cond_mrope_offset)
-        arena.gather_region("uncond_mrope_offset", safe_state_rows, uncond_mrope_offset)
         arena.gather_region("latents", safe_state_rows, stored_latents)
         arena.gather_region("last_sample", safe_state_rows, stored_last_sample)
         arena.gather_region("model_output_0", safe_state_rows, stored_m0)
@@ -619,10 +628,10 @@ class _SuperDiffusionDenoiseForward(nn.Module):
             step_index,
             total_steps,
             guidance_scale=self.diff_buffers.guidance_scale[:1],
-            cond_text_length=cond_len.reshape(1),
-            uncond_text_length=uncond_len.reshape(1),
-            cond_mrope_offset=cond_mrope_offset.reshape(1),
-            uncond_mrope_offset=uncond_mrope_offset.reshape(1),
+            cond_text_length=cond_len,
+            uncond_text_length=uncond_len,
+            cond_mrope_offset=cond_mrope_offset,
+            uncond_mrope_offset=uncond_mrope_offset,
             image_width=self.diff_buffers.image_width[:1],
             image_height=self.diff_buffers.image_height[:1],
         )
@@ -729,16 +738,37 @@ def _cosmos3_super_identity(
 
 @dataclass(frozen=True)
 class PreparationConfig(BasePreparationConfig):
-    """Preparation settings for single-GPU Cosmos3-Super multimodal omni graph capture."""
+    """Preparation settings for local Cosmos3-Super multimodal omni graph capture."""
 
     parameters: Cosmos3SuperParameters = field(default_factory=lambda: RECIPE.parameters)
     context: int = DEFAULT_CONTEXT
     device: int = 0
     dtype: torch.dtype = torch.bfloat16
 
+    @property
+    def devices(self) -> tuple[int, ...]:
+        return (0, 1) if self.parameters.guidance.cfg_parallel else (self.device,)
+
+    def rank_device(self, rank, group, storage) -> int:
+        world = len(self.devices)
+        if type(rank) is not int or not 0 <= rank < world:
+            raise ValueError("Cosmos3-Super rank outside the local GPU group")
+        if (group is None) != (world == 1) or (
+            group is not None and (dist.get_rank(group), dist.get_world_size(group)) != (rank, world)
+        ):
+            raise ValueError("Cosmos3-Super control group does not match CFG placement")
+        device = self.devices[rank]
+        if storage is not None and (storage.rank, storage.world, storage.device) != (rank, world, device):
+            raise ValueError("Cosmos3-Super CoreStorage does not match rank placement")
+        return device
+
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, Cosmos3SuperParameters):
             raise TypeError("Cosmos3-Super PreparationConfig requires Cosmos3SuperParameters")
+        if self.parameters.tensor_parallel not in (None, len(self.devices)):
+            raise ValueError("tensor parallel size does not match CFG placement")
+        if self.parameters.guidance.cfg_parallel and self.dtype != torch.bfloat16:
+            raise ValueError("Cosmos3-Super prediction exchange requires BF16")
         if type(self.context) is not int or self.context < PAGE_TOKENS or self.context % PAGE_TOKENS != 0:
             raise ValueError(f"Cosmos3-Super context must be a positive multiple of {PAGE_TOKENS}, got {self.context}")
         if self.prefill_chunk_size < PAGE_TOKENS or self.prefill_chunk_size % PAGE_TOKENS != 0:
@@ -771,10 +801,16 @@ def prepare_from_modules(
     scheduler_sigma_min: float = DEFAULT_UNIPC_SIGMA_MIN,
     scheduler_sigma_max: float = DEFAULT_UNIPC_SIGMA_MAX,
     scheduler_num_train_timesteps: int = DEFAULT_NUM_TRAIN_TIMESTEPS,
+    exchange: PredictionGather | None = None,
     progress: Any = None,
 ) -> PreparedModel:
     """Capture unified vision, multimodal text, and CFG diffusion graphs over shared weights."""
     params = config.parameters
+    if params.guidance.cfg_parallel != (exchange is not None):
+        raise ValueError("CFG placement and prediction exchange must agree")
+    rank = config.devices.index(config.device)
+    branch = None if exchange is None else CFGBranch(rank, exchange)
+    coordinator = None if exchange is None else exchange.coordinator
     torch_device = torch.device("cuda", config.device)
     torch.cuda.set_device(torch_device)
 
@@ -786,6 +822,8 @@ def prepare_from_modules(
     num_kv_heads = int(cfg.num_key_value_heads)
     head_dim = int(cfg.head_dim)
     patch_dim = int(cfg.patch_latent_dim)
+    if branch is not None and patch_dim != PATCH_LATENT_DIM:
+        raise ValueError(f"CFG prediction exchange requires {PATCH_LATENT_DIM} channels per patch")
     vocab_size = int(cfg.vocab_size)
     deepstack_layers = len(vcfg.deepstack_visual_indexes)
     patches_per_feature = int(vcfg.spatial_merge_size) ** 2
@@ -999,6 +1037,7 @@ def prepare_from_modules(
         default_steps=params.steps,
     )
     session = RecordedPreparationSession(
+        coordinator=coordinator,
         compile_workers=config.compile_workers,
         autotune_effort=config.autotune_effort,
         tuning_replica=config.tuning_replica,
@@ -1170,6 +1209,13 @@ def prepare_from_modules(
     for spec in resolutions:
         resolutions_by_patches.setdefault(spec.patch_tokens, []).append(spec)
 
+    if exchange is not None:
+        exchange.declare(session, resolutions_by_patches)
+        # Functional sampling exchanges token decisions before updating either replica's history.
+        for forward in forwards.values():
+            if isinstance(forward, (PreparedTextGeneration, PreparedTextResume)):
+                forward.sampling.attach_broadcast(branch.broadcast_sample)
+
     encode_stage = Cosmos3TextPrefixEncoder(
         transformer,
         max_text_tokens=max_text_tokens,
@@ -1180,6 +1226,7 @@ def prepare_from_modules(
     denoise_modules: dict[int, Cosmos3SuperDenoiser] = {
         patch_tokens: Cosmos3SuperDenoiser(
             transformer,
+            branch=branch,
             width=group[0].width,
             height=group[0].height,
             text_seq_len=max_text_tokens,
@@ -1386,6 +1433,7 @@ def prepare_from_modules(
     graphs, compiled = capture_forwards(
         forwards,
         signatures,
+        coordinator=coordinator,
         session=session,
         device=torch_device,
         stream=stream,
@@ -1546,8 +1594,8 @@ def prepare_from_modules(
         + _module_tensor_bytes(vision_encoder)
     )
     memory_report = dict(
-        rank=0,
-        world_size=1,
+        rank=rank,
+        world_size=len(config.devices),
         device=config.device,
         weights_bytes=weights_bytes,
         decode_weight_bytes=decode_weight_bytes,
@@ -1626,8 +1674,19 @@ def prepare_from_modules(
         graph_pool,
         session,
     )
+    rebuild_weights = declare_cosmos3_weights(transformer, vae, vision_encoder=vision_encoder)
+    if exchange is not None:
+        from ignition.preparation.rebuild_manifest import (
+            Replicated,
+            annotate_partition,
+            declared_views,
+        )
+
+        for _, _, tensor, _, _ in declared_views(rebuild_weights):
+            annotate_partition(tensor, Replicated())
     return PreparedModel(
         device=config.device,
+        close_resources=() if exchange is None else (exchange.runtime,),
         graphs=graphs,
         buffers=all_buffers,
         signatures=signatures,
@@ -1637,18 +1696,22 @@ def prepare_from_modules(
         memory_report=memory_report,
         export_zero_ranges=export_zero_ranges,
         resources=resources,
-        rebuild_weights=declare_cosmos3_weights(transformer, vae, vision_encoder=vision_encoder),
+        rebuild_weights=rebuild_weights,
     )
 
 
+@with_autotune_effort
 def prepare(
     snapshot: str | Path,
     config: PreparationConfig,
     *,
+    rank: int = 0,
+    group=None,
     progress: Any = None,
     core_storage: Any = None,
 ) -> PreparedModel:
     """Stream Cosmos3-Super from `snapshot` and capture unified multimodal omni graphs."""
+    config = replace(config, device=config.rank_device(rank, group, core_storage))
     snapshot_path = Path(snapshot)
     transformer_dir = snapshot_path / "transformer"
     vae_dir = snapshot_path / "vae"
@@ -1727,17 +1790,26 @@ def prepare(
         if sched_cfg.get("num_train_timesteps") is not None:
             num_train_timesteps = int(sched_cfg["num_train_timesteps"])
 
-    return prepare_from_modules(
-        transformer=transformer,
-        vae=vae,
-        vision_encoder=vision_encoder,
-        frontend_dir=snapshot_path,
-        config=config,
-        model_id="nvidia/Cosmos3-Super",
-        core_storage=core_storage,
-        workspace_pool=workspace_pool,
-        scheduler_sigma_min=sigma_min,
-        scheduler_sigma_max=sigma_max,
-        scheduler_num_train_timesteps=num_train_timesteps,
-        progress=progress,
-    )
+    with ExitStack() as transport:
+        exchange = None
+        if group is not None:
+            exchange = PredictionGather(group, torch_device, core_storage, max(r.patch_tokens for r in resolutions))
+            transport.callback(exchange.runtime.close)
+        prepared = prepare_from_modules(
+            transformer=transformer,
+            vae=vae,
+            vision_encoder=vision_encoder,
+            frontend_dir=snapshot_path,
+            config=config,
+            model_id="nvidia/Cosmos3-Super",
+            core_storage=core_storage,
+            workspace_pool=workspace_pool,
+            scheduler_sigma_min=sigma_min,
+            scheduler_sigma_max=sigma_max,
+            scheduler_num_train_timesteps=num_train_timesteps,
+            exchange=exchange,
+            progress=progress,
+        )
+        # PreparedModel retains the channel through graph teardown and closes it before CoreStorage.
+        transport.pop_all()
+        return prepared

@@ -25,6 +25,7 @@ from diffusers.models.transformers.transformer_cosmos3 import Cosmos3OmniTransfo
 import numpy as np
 import torch
 
+from hyperflare_diffusion_recipes.recipes.cosmos3_super.collectives import CFGBranch
 from hyperflare_diffusion_recipes.recipes.cosmos3_super.recipe import (
     DEFAULT_GUIDANCE_SCALE,
     MAX_STEPS,
@@ -220,6 +221,7 @@ class Cosmos3SuperDenoiser(Cosmos3VelocityPredictor):
         sigma_max: float = DEFAULT_UNIPC_SIGMA_MAX,
         num_train_timesteps: int = DEFAULT_NUM_TRAIN_TIMESTEPS,
         vae_spatial_compression: int = VAE_SPATIAL_COMPRESSION,
+        branch: CFGBranch | None = None,
     ) -> None:
         super().__init__(
             transformer,
@@ -229,6 +231,7 @@ class Cosmos3SuperDenoiser(Cosmos3VelocityPredictor):
             resolutions=resolutions,
             vae_spatial_compression=vae_spatial_compression,
         )
+        self.branch = branch
         self.max_steps = int(max_steps)
         tables = build_unipc_bh2_tables(
             max_steps=self.max_steps,
@@ -261,8 +264,8 @@ class Cosmos3SuperDenoiser(Cosmos3VelocityPredictor):
     def predict_cfg_velocity(
         self,
         latents: torch.Tensor,
-        cond_prefix_kv: torch.Tensor,
-        uncond_prefix_kv: torch.Tensor,
+        cond_prefix_kv: torch.Tensor | None,
+        uncond_prefix_kv: torch.Tensor | None,
         step_index: int | torch.Tensor,
         total_steps: int | torch.Tensor,
         *,
@@ -278,24 +281,22 @@ class Cosmos3SuperDenoiser(Cosmos3VelocityPredictor):
         total_idx, step_idx = self._clamped_schedule_indices(step_index, total_steps)
         t_scaled = self.model_timesteps_table[total_idx, step_idx]
 
-        cond_v = self.predict_velocity_for_timestep(
-            latents,
-            cond_prefix_kv,
-            t_scaled,
-            text_length=cond_text_length,
-            mrope_offset=cond_mrope_offset,
-            image_width=image_width,
-            image_height=image_height,
-        ).float()
-        uncond_v = self.predict_velocity_for_timestep(
-            latents,
-            uncond_prefix_kv,
-            t_scaled,
-            text_length=uncond_text_length,
-            mrope_offset=uncond_mrope_offset,
-            image_width=image_width,
-            image_height=image_height,
-        ).float()
+        def predict(kv, length, offset):
+            return self.predict_velocity_for_timestep(
+                latents, kv, t_scaled, text_length=length, mrope_offset=offset,
+                image_width=image_width, image_height=image_height,
+            )
+
+        if self.branch is None:
+            cond_v = predict(cond_prefix_kv, cond_text_length, cond_mrope_offset).float()
+            uncond_v = predict(uncond_prefix_kv, uncond_text_length, uncond_mrope_offset).float()
+        else:
+            if self.branch.rank == 0:
+                local = predict(cond_prefix_kv, cond_text_length, cond_mrope_offset)
+            else:
+                local = predict(uncond_prefix_kv, uncond_text_length, uncond_mrope_offset)
+            # Gather before conversion. A reduction of scaled contributions would round differently.
+            cond_v, uncond_v = self.branch.gather(local).float().chunk(2, dim=0)
 
         if isinstance(guidance_scale, torch.Tensor):
             scale = guidance_scale.to(device=cond_v.device, dtype=torch.float32).reshape(-1)
@@ -354,8 +355,8 @@ class Cosmos3SuperDenoiser(Cosmos3VelocityPredictor):
     def forward(
         self,
         latents: torch.Tensor,
-        cond_prefix_kv: torch.Tensor,
-        uncond_prefix_kv: torch.Tensor,
+        cond_prefix_kv: torch.Tensor | None,
+        uncond_prefix_kv: torch.Tensor | None,
         last_sample: torch.Tensor,
         model_output_0: torch.Tensor,
         model_output_1: torch.Tensor,

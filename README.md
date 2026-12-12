@@ -10,7 +10,7 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
 
 | Alias | Checkpoint | Modality | GPUs | Default steps |
 |---|---|---|---|---|
-| `cosmos3-super` | `nvidia/Cosmos3-Super` | Text + image → text + image (omni, MXFP8/BF16, CFG) | 1 | 35 (1–50) |
+| `cosmos3-super` | `nvidia/Cosmos3-Super` | Text + image → text + image (omni, MXFP8/BF16, CFG) | 1 or 2 with `--cfg-parallel` | 35 (1 to 50) |
 | `cosmos3-super-t2i-4step` | `nvidia/Cosmos3-Super-Text2Image-4Step` | Text → text + image (omni, MXFP8/BF16) | 1 | 4 (fixed) |
 | `qwen-image-2.1-turbo` | `Qwen/Qwen-Image-2.1-Turbo` | Text → image | 1 | 8 (1–64) |
 | `qwen-image-2.1` | `Qwen/Qwen-Image-2.1` | Text → image | 1 | 8 (1–64) |
@@ -31,6 +31,12 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
 - `tests/` — CPU contract/unit tests and CUDA/serving integration tests.
 
 ## Usage
+
+`ignition-diffusion export cosmos3-super --gpus 0,1 --cfg-parallel` assigns
+conditional and unconditional predictions to separate local SM120 GPUs. Each
+GPU must fit the entire model and request state. Both ranks apply guidance
+and UniPC to the same pair of predictions. Without the flag, one GPU runs
+both predictions. Two-GPU capture and native replay require hardware qualification.
 
 Install dependencies (resolving `ignition[prepare]` from
 `NVIDIA/hyperflare-inference` and `flashinfer-python[b12x]` from

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Cosmos3-Super single-GPU multimodal omni (`text+image -> text+image`) recipe declaration.
+"""Cosmos3-Super multimodal omni (`text+image -> text+image`) recipe declaration.
 
 Imports no GPU, PyTorch, or Diffusers modules so CLI help, resolution, and
 memory planning run offline without a CUDA runtime.
@@ -9,13 +9,15 @@ memory planning run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from ignition.components.capacity import request_capacity
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
 from ignition.errors import UsageError
 from ignition.parameters import (
     ParameterContext,
+    ParameterGroup,
     ParameterScope,
     RecipeParameters,
     VisionParameters,
@@ -119,8 +121,62 @@ _DEFAULT_TEXT_STATE_ROW_BYTES = _estimate_text_state_row_bytes()
 
 
 @dataclass(frozen=True)
+class CFGParallelParameters(ParameterGroup):
+    """Split generation passes while replicating the omni model on both ranks."""
+
+    cfg_parallel: bool = param(
+        False,
+        flag="--cfg-parallel",
+        group="diffusion options",
+        scope=ParameterScope.DEPLOYMENT,
+        help="run conditional and unconditional predictions on two local SM120 GPUs",
+    )
+
+    @property
+    def ranks(self) -> int:
+        return 2 if self.cfg_parallel else 1
+
+    def filter_world_sizes(self, world_sizes, context):
+        return tuple(size for size in world_sizes if size == self.ranks)
+
+    def validate(self, context: ParameterContext) -> None:
+        if type(self.cfg_parallel) is not bool:
+            raise UsageError("cfg_parallel must be a boolean")
+        if context.world_size is not None and context.world_size != self.ranks:
+            raise UsageError("Cosmos3-Super requires one GPU by default or two with --cfg-parallel")
+        if self.cfg_parallel and context.world_size is not None and any(g.capability != (12, 0) for g in context.gpus):
+            raise UsageError("--cfg-parallel requires two SM120 GPUs")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        # Undo the planner's division before applying any per-replica quantization savings.
+        if self.cfg_parallel and context.root.quantization == "bf16":
+            return _COSMOS3_SUPER_STORED_BYTES
+        return weights_bytes * (context.world_size or 1)
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        if not self.cfg_parallel:
+            return costs
+        params = context.root
+        slots = request_capacity(params.max_concurrency) + 1
+        # Two BF16 KV prefixes per diffusion row, including the null row. The MXFP8
+        # estimate already includes three default rows. BF16 storage covers weights only.
+        prefix_bytes = 2 * 2 * NUM_HIDDEN_LAYERS * NUM_KV_HEADS * HEAD_DIM * 2
+        included = 0 if params.quantization == "bf16" else 3 * DEFAULT_MAX_TEXT_TOKENS
+        extra = max(0, slots * params.max_text_tokens - included) * prefix_bytes
+        patches = max(r.area for r in params.resolutions.parsed()) // CANVAS_MULTIPLE**2
+        # Four FP32 solver planes per row, plus IPC staging, signals and the gathered pair.
+        extra += slots * patches * PATCH_LATENT_DIM * 4 * 4 + (8 << 20)
+        return replace(costs, graph_bytes=costs.graph_bytes + extra)
+
+    def manifest_parameters(self, context: ParameterContext):
+        return super().manifest_parameters(context) if self.cfg_parallel else []
+
+
+@dataclass(frozen=True)
 class Cosmos3SuperParameters(RecipeParameters):
-    """Preparation parameters for single-GPU Cosmos3-Super multimodal omni serving."""
+    """Preparation parameters for Cosmos3-Super multimodal omni serving."""
+
+    guidance: CFGParallelParameters = CFGParallelParameters()
 
     resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
         catalog=DEFAULT_RESOLUTIONS,
@@ -183,6 +239,8 @@ class Cosmos3SuperParameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.multi_host or self.roce_ring or self.roce_chain:
+            raise UsageError("Cosmos3-Super requires local GPUs")
         if not MIN_STEPS <= self.steps <= MAX_STEPS:
             raise UsageError(
                 f"cosmos3-super steps must be in [{MIN_STEPS}, {MAX_STEPS}], got {self.steps}"
@@ -215,18 +273,24 @@ def prepare(
     """Prepare captured vision, autoregressive text, and CFG diffusion graphs for Cosmos3-Super."""
     from .bootstrap import PreparationConfig, prepare as prepare_model
 
-    if plan.world_size != 1 or ranks is not None:
-        raise ValueError("Cosmos3-Super preparation supports one local GPU")
+    if ranks is not None or plan.world_size != plan.parameters.guidance.ranks:
+        raise ValueError("Cosmos3-Super local GPU count does not match CFG placement")
     kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs
     )
     config = PreparationConfig(**kwargs)
+    if plan.world_size == 2:
+        from ignition.preparation.rank_group import prepare_group
+
+        config = replace(config, preparation_capabilities=((12, 0),))
+        return prepare_group(snapshot, config, prepare_model, progress=progress, core_storage=core_storage)
     return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)
 
 
 def usage(prepared):
-    """Report single-rank device memory usage after preparation."""
-    return (RankUsage(prepared.memory_report["pages"], prepared.memory_report["free_device_bytes"]),)
+    """Report the full paged cache and remaining memory on each replica."""
+    report = prepared.memory_report
+    return tuple(RankUsage(r["pages"], r["free_device_bytes"]) for r in report.get("ranks", (report,)))
 
 
 RECIPE = Recipe(
@@ -263,15 +327,16 @@ RECIPE = Recipe(
         vision=VisionParameters(),
     ),
     ranks=MappingProxyType(
-        {
-            1: RankCosts(
+        dict.fromkeys(
+            (1, 2),
+            RankCosts(
                 state_row_bytes=_DEFAULT_TEXT_STATE_ROW_BYTES,
                 page_bytes=_DEFAULT_PAGE_BYTES,
                 graph_bytes=4 << 30,
                 vision_bytes=VISION_STAGING_BYTES,
                 vision_slot_bytes=VISION_SLOT_BYTES,
             ),
-        }
+        )
     ),
     max_images=VISION_MAX_IMAGES,
     image_bytes=32 << 20,
