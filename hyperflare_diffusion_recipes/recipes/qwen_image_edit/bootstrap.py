@@ -64,6 +64,7 @@ import torch
 import torch.nn as nn
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 
+from hyperflare_diffusion_recipes.components.mxfp8 import MXFP8Linear, MXFP8WorkspacePool
 from hyperflare_diffusion_recipes.components.philox import PhiloxGaussianNoise
 from hyperflare_diffusion_recipes.components.preparation import (
     COMPLETION_RECORD_FIELDS,
@@ -99,6 +100,7 @@ from hyperflare_diffusion_recipes.recipes.qwen_image_edit.recipe import (
     MIN_STEPS,
     MIN_TRUE_CFG_SCALE,
     PATCH_STRIDE,
+    QUANTIZATION_CHOICES,
     QWEN_IMAGE_EDIT_CHAT_TEMPLATE,
     QWEN_IMAGE_EDIT_SYSTEM_PROMPT,
     RECIPE,
@@ -219,6 +221,9 @@ def _move_module_persistent(
 ) -> None:
     """Materialize every parameter and buffer of `module` onto `device` (persistent when exporting)."""
     for sub in module.modules():
+        if isinstance(sub, MXFP8Linear):
+            # Conversion already placed both the packed planes and the bias in persistent storage.
+            continue
         for name, param in list(sub._parameters.items()):
             if param is None:
                 continue
@@ -228,6 +233,41 @@ def _move_module_persistent(
             if buf is None:
                 continue
             sub._buffers[name] = _materialize_tensor(buf.data, device=device, dtype=buf.dtype, core_storage=core_storage)
+
+
+_MXFP8_PROJECTIONS = (
+    "attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0",
+    "attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj", "attn.to_add_out",
+    "img_mlp.net.0.proj", "img_mlp.net.2", "txt_mlp.net.0.proj", "txt_mlp.net.2",
+)
+
+
+def _prepare_transformer(
+    transformer: QwenImageTransformer2DModel,
+    *,
+    quantization: str,
+    device: torch.device,
+    core_storage: Any,
+) -> MXFP8WorkspacePool | None:
+    """Pack both denoiser streams before allocating persistent storage for the remaining weights."""
+    pool = None
+    if quantization == "mxfp8":
+        if not transformer.transformer_blocks:
+            raise ValueError("Qwen-Image-Edit MXFP8 requires denoiser blocks")
+        for block in transformer.transformer_blocks:
+            for path in _MXFP8_PROJECTIONS:
+                linear = block.get_submodule(path)
+                if not isinstance(linear, nn.Linear) or linear.weight.dtype != torch.bfloat16 or linear.in_features % 128:
+                    raise ValueError(f"Qwen-Image-Edit MXFP8 requires a BF16 linear with 128-aligned input at {path}")
+
+        pool = MXFP8WorkspacePool(device, initial_bytes=256, core_storage=core_storage)
+        for block in transformer.transformer_blocks:
+            for path in _MXFP8_PROJECTIONS:
+                packed = MXFP8Linear.from_linear(block.get_submodule(path), workspace_pool=pool, core_storage=core_storage)
+                block.set_submodule(path, packed)
+
+    _move_module_persistent(transformer, device=device, core_storage=core_storage)
+    return pool
 
 
 def declare_qwen_image_edit_weights(
@@ -739,6 +779,7 @@ def _qwen_edit_identity(
     default_steps: int,
     encoder_seq_len: int,
     drop_idx: int,
+    quantization: str,
 ) -> str:
     payload = json.dumps(
         {
@@ -750,6 +791,7 @@ def _qwen_edit_identity(
             "encoder_seq_len": int(encoder_seq_len),
             "drop_idx": int(drop_idx),
             "contract": "qwen-image-edit-2509.v1",
+            **({"quantization": quantization} if quantization != "bf16" else {}),
         },
         sort_keys=True,
     )
@@ -767,6 +809,10 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, QwenImageEditParameters):
             raise TypeError("Qwen-Image-Edit PreparationConfig requires QwenImageEditParameters")
+        if self.parameters.quantization not in QUANTIZATION_CHOICES:
+            raise ValueError(f"Qwen-Image-Edit quantization must be one of {QUANTIZATION_CHOICES}")
+        if self.parameters.quantization == "mxfp8" and self.dtype != torch.bfloat16:
+            raise ValueError("Qwen-Image-Edit MXFP8 requires BF16 checkpoint weights")
 
 
 @torch.no_grad()
@@ -823,7 +869,9 @@ def prepare_from_modules(
     # Materialize weights onto target CUDA device (persistent storage during export).
     _move_module_persistent(visual, device=torch_device, core_storage=core_storage)
     _move_module_persistent(language_model, device=torch_device, core_storage=core_storage)
-    _move_module_persistent(transformer, device=torch_device, core_storage=core_storage)
+    workspace_pool = _prepare_transformer(
+        transformer, quantization=params.quantization, device=torch_device, core_storage=core_storage
+    )
     _move_module_persistent(vae, device=torch_device, core_storage=core_storage)
     gc.collect()
     visual.eval()
@@ -1135,10 +1183,20 @@ def prepare_from_modules(
 
     effective_retain = bool(config.retain_graphs or core_storage is not None)
     with torch.no_grad(), torch.cuda.device(torch_device):
+        # Resolve every denoiser shape before any graph retains a pointer into the shared workspace.
+        if workspace_pool is not None:
+            for name, forward_mod in forwards.items():
+                if signatures[name].kind == "diffusion_denoise":
+                    _seed_for_graph(name)
+                    forward_mod()
+
         for name, forward_mod in forwards.items():
             _seed_for_graph(name)
+            if workspace_pool is not None:
+                stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                forward_mod()
+                if workspace_pool is None or signatures[name].kind != "diffusion_denoise":
+                    forward_mod()
                 forward_mod()
             stream.synchronize()
 
@@ -1240,6 +1298,7 @@ def prepare_from_modules(
         default_steps=params.steps,
         encoder_seq_len=encoder_seq_len,
         drop_idx=drop_idx,
+        quantization=params.quantization,
     )
     server_config = diffusion_server_config(
         model_id=model_id,
@@ -1282,6 +1341,12 @@ def prepare_from_modules(
     session = DiffusionSession()
     session.freeze()
     rebuild_weights = declare_qwen_image_edit_weights(visual, language_model, transformer, vae)
+    zero_ranges = buffers.zero_ranges()
+    if workspace_pool is not None:
+        zero_ranges += storage_ranges(workspace_pool.buffer)
+        memory_report["quantization"] = params.quantization
+        memory_report["mxfp8_workspace_bytes"] = workspace_pool.nbytes
+        memory_report["mxfp8_quantized_linears"] = len(transformer.transformer_blocks) * len(_MXFP8_PROJECTIONS)
 
     return PreparedModel(
         device=config.device,
@@ -1293,7 +1358,7 @@ def prepare_from_modules(
         server_config=server_config,
         memory_report=memory_report,
         forwards=forwards,
-        export_zero_ranges=buffers.zero_ranges(),
+        export_zero_ranges=zero_ranges,
         rebuild_weights=rebuild_weights,
         resources=(
             buffers,

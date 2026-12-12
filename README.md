@@ -41,6 +41,12 @@ uv sync --extra test
 .venv/bin/ignition-diffusion export z-image-turbo --gpus 0
 ```
 
+`ignition-diffusion export qwen-image-edit-2509 --gpus 0 --quantization mxfp8`
+converts the denoiser's image and text attention and MLP projections to MXFP8.
+The default is `bf16`. Modulation, the text and vision encoders, and the VAE
+retain checkpoint precision. MXFP8 image quality and CUDA graph replay for this
+checkpoint are not qualified.
+
 Serve the exported core with the native `flare` binary from
 `NVIDIA/hyperflare-inference`:
 

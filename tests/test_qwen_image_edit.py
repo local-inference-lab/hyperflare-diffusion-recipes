@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 import io
 import json
 import os
@@ -22,8 +23,11 @@ from diffusers.models.autoencoders.autoencoder_kl_qwenimage import AutoencoderKL
 from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformer2DModel
 from diffusers.pipelines.qwenimage.pipeline_qwenimage_edit_plus import calculate_shift
 from diffusers.schedulers.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
+from ignition.cli import parse_args
+from ignition.cli.preparation import resolve_parameters
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, VisionParameters
+from ignition.parameters import ParameterContext, ParameterScope, VisionParameters
+from ignition.planning import Gpu, fit
 from ignition.preparation import runtime_core_pb2 as pb
 from ignition.preparation.rebuild_manifest import declared_views
 from jinja2 import Environment
@@ -35,15 +39,20 @@ import torch
 from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLConfig
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 
+from hyperflare_diffusion_recipes.components.mxfp8 import MXFP8Linear
 from hyperflare_diffusion_recipes.components.preparation import (
     STATUS_ERROR,
     STATUS_FINISHED,
     STATUS_RUNNING,
+    DiffusionResolutionSpec,
 )
 from hyperflare_diffusion_recipes.parameters import DiffusionResolutionsParameters
-from hyperflare_diffusion_recipes.recipes import aliases, resolve
+from hyperflare_diffusion_recipes.recipes import aliases, recipes, resolve
 from hyperflare_diffusion_recipes.recipes.qwen_image_edit.bootstrap import (
     PreparationConfig,
+    _MXFP8_PROJECTIONS,
+    _prepare_transformer,
+    _qwen_edit_identity,
     extract_qwen_edit_token_templates,
     prepare_from_modules,
 )
@@ -182,6 +191,7 @@ def _build_synthetic_modules(
     *,
     dtype: torch.dtype = torch.float32,
     seed: int = 123,
+    dit_heads: int = 2,
 ) -> tuple[Qwen2_5_VLForConditionalGeneration, QwenImageTransformer2DModel, AutoencoderKLQwenImage]:
     torch.manual_seed(seed)
     vl_cfg = Qwen2_5_VLConfig(
@@ -224,7 +234,7 @@ def _build_synthetic_modules(
         out_channels=16,
         num_layers=2,
         attention_head_dim=32,
-        num_attention_heads=2,
+        num_attention_heads=dit_heads,
         joint_attention_dim=64,
         axes_dims_rope=(8, 12, 12),
     ).to(dtype=dtype).eval()
@@ -322,6 +332,79 @@ def test_recipe_registration_parameters_and_chat_template():
         f"<|im_start|>system\n{QWEN_IMAGE_EDIT_SYSTEM_PROMPT}<|im_end|>\n"
         "<|im_start|>user\nA blue budgie on a branch.<|im_end|>\n<|im_start|>assistant\n"
     )
+
+
+def test_qwen_edit_quantization_cli_and_core_compatibility(tmp_path):
+    model = resolve("qwen-image-edit-2509")
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=model.checkpoint, defaults=RECIPE.parameters, world_size=1)
+    config = tmp_path / "config.toml"
+    config.write_text("")
+
+    def parse(*args):
+        argv = ["export", "--config", str(config), model.checkpoint.alias, *args]
+        return resolve_parameters(model, parse_args(argv, recipes=recipes()))
+
+    default = parse()
+    assert default == parse("--quantization", "bf16") == RECIPE.parameters
+    assert not any(key == "quantization" for key, _, _ in default.manifest_parameters(ctx))
+    packed = parse("--quantization", "mxfp8")
+    assert ("quantization", ParameterScope.TARGET_WEIGHT, "mxfp8") in packed.manifest_parameters(ctx)
+    replay = parse(*packed.reproduction_args(ctx))
+    assert replay.manifest_parameters(ctx) == packed.manifest_parameters(ctx)
+    with pytest.raises(SystemExit):
+        parse("--quantization", "fp16")
+    with pytest.raises(UsageError, match="quantization"):
+        QwenImageEditParameters(quantization="fp16").validate(ctx)
+    with pytest.raises(ValueError, match="quantization"):
+        PreparationConfig(parameters=QwenImageEditParameters(quantization="fp16"))
+    with pytest.raises(ValueError, match="BF16"):
+        PreparationConfig(parameters=packed, dtype=torch.float16)
+
+    def identity(params):
+        return _qwen_edit_identity(
+            model_id="qwen-edit", resolutions=[DiffusionResolutionSpec(128, 96, 48)],
+            patch_capacities=[64], text_buckets=[64], default_steps=4, encoder_seq_len=96,
+            drop_idx=64, quantization=params.quantization,
+        )
+
+    assert identity(default) == "c57cefa9c1a8322e01f3a32efa95f32cde7dc7d8f0af3d248ae4be3be2999f6b"
+    assert identity(packed) != identity(default)
+
+
+def test_qwen_edit_mxfp8_plan_matches_diffusers_block_geometry():
+    with torch.device("meta"):
+        dit = QwenImageTransformer2DModel()
+    block = dit.transformer_blocks[0]
+    weights = {
+        name: module.weight for name, module in block.named_modules()
+        if isinstance(module, torch.nn.Linear) and name.startswith(("attn.", "img_mlp.", "txt_mlp."))
+    }
+    assert set(weights) == set(_MXFP8_PROJECTIONS)
+    assert all(m % 128 == k % 128 == 0 for m, k in (w.shape for w in weights.values()))
+    elements = sum(w.numel() for w in weights.values()) * len(dit.transformer_blocks)
+    checkpoint = RECIPE.checkpoints[0]
+    gpu = Gpu(index=0, name="RTX PRO 6000", uuid="GPU-0", total_bytes=96 << 30, free_bytes=94 << 30, capability=(12, 0))
+    bf16 = fit(RECIPE, checkpoint, (gpu,))
+    packed = fit(RECIPE, checkpoint, (gpu,), parameters=replace(RECIPE.parameters, quantization="mxfp8"))
+    assert bf16.weights_bytes == checkpoint.device_bytes
+    assert packed.weights_bytes == checkpoint.device_bytes - elements + elements // 32
+    assert packed.graph_bytes > bf16.graph_bytes
+    assert packed.live_bytes == bf16.live_bytes
+    assert packed.fixed_bytes < bf16.fixed_bytes
+
+
+@torch.no_grad()
+def test_qwen_edit_bf16_preserves_denoiser_and_mxfp8_rejects_unaligned_blocks():
+    _, dit, _ = _build_synthetic_modules(dtype=torch.bfloat16)
+    block = dit.transformer_blocks[0]
+    x = torch.randn(1, 8, dit.inner_dim, dtype=torch.bfloat16)
+    expected = block.img_mlp(block.attn.to_q(x))
+    device = torch.device("cpu")
+    with pytest.raises(ValueError, match="128-aligned"):
+        _prepare_transformer(dit, quantization="mxfp8", device=device, core_storage=None)
+    pool = _prepare_transformer(dit, quantization=RECIPE.parameters.quantization, device=device, core_storage=None)
+    assert pool is None
+    assert torch.equal(block.img_mlp(block.attn.to_q(x)), expected)
 
 
 @torch.no_grad()
@@ -623,13 +706,17 @@ def test_qwen_edit_decoder_matches_upstream():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("quantization", ["bf16", "mxfp8"])
 @torch.no_grad()
-def test_synthetic_cuda_graph_capture_and_full_edit_t2i_replay(tmp_path: Path):
+def test_synthetic_cuda_graph_capture_and_full_edit_t2i_replay(tmp_path: Path, quantization: str):
     """Capture VISION, ENCODE, DENOISE, and DECODE CUDA graphs and replay edit + T2I + error paths."""
     proc_dir = _build_synthetic_processor_dir(tmp_path / "proc")
-    vl, dit, vae = _build_synthetic_modules(dtype=torch.bfloat16, seed=55)
+    vl, dit, vae = _build_synthetic_modules(
+        dtype=torch.bfloat16, seed=55, dit_heads=4 if quantization == "mxfp8" else 2
+    )
 
     params = QwenImageEditParameters(
+        quantization=quantization,
         resolutions=DiffusionResolutionsParameters(catalog="128x128,128x96", spatial_multiple=32, min_side=64, max_side=256),
         steps=4,
         max_concurrency=2,
@@ -689,6 +776,18 @@ def test_synthetic_cuda_graph_capture_and_full_edit_t2i_replay(tmp_path: Path):
     for mod in (vl.model.visual, vl.model.language_model, dit, vae):
         for name, param in mod.named_parameters():
             assert param.data_ptr() in declared_ptrs, f"undeclared parameter {name}"
+
+    if quantization == "mxfp8":
+        packed = [m for m in dit.modules() if isinstance(m, MXFP8Linear)]
+        assert len(packed) == 24
+        workspace = packed[0].workspace_pool.buffer
+        assert (workspace.data_ptr(), workspace.nbytes) in prepared.export_zero_ranges
+        assert workspace.data_ptr() not in declared_ptrs
+        for module in packed:
+            assert module.workspace_pool.buffer is workspace
+            assert module.mxfp8_weight.weight.values.data_ptr() in declared_ptrs
+            assert module.mxfp8_weight.weight.scale_mma.data_ptr() in declared_ptrs
+        workspace.fill_(0xFF)
 
     bufs = prepared.buffers
     device = torch.device("cuda", 0)

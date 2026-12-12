@@ -9,7 +9,7 @@ memory planning run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
@@ -127,6 +127,12 @@ QWEN_IMAGE_EDIT_CHAT_TEMPLATE = (
 _QWEN_IMAGE_EDIT_STORED_BYTES = 57_725_000_000
 _QWEN_IMAGE_EDIT_DEVICE_BYTES = 56_800_000_000
 
+QUANTIZATION_CHOICES = ("bf16", "mxfp8")
+_DIT_WIDTH = 3072
+# Per block: eight attention matrices and two pairs of 4x expansion/contraction matrices.
+# Each group of 32 BF16 weights becomes 32 E4M3 values and one UE8M0 scale.
+_MXFP8_WEIGHT_SAVINGS = 60 * (8 + 2 * 2 * 4) * _DIT_WIDTH**2 // 32 * (64 - 33)
+
 _DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
     prompt_shape=(STORED_PROMPT_TOKENS, TEXT_EMBED_DIM),
     latent_shape=(MAX_REF_LATENT_TOKENS, PACKED_LATENT_DIM),
@@ -175,6 +181,36 @@ class QwenImageEditParameters(RecipeParameters):
         dict_key="prompt_encoder",
         scope=ParameterScope.COMBINE,
     )
+    quantization: str = param(
+        "bf16",
+        flag="--quantization",
+        group="diffusion options",
+        choices=QUANTIZATION_CHOICES,
+        scope=ParameterScope.TARGET_WEIGHT,
+        help="denoiser attention and MLP linear weight format (default: bf16)",
+        status_label=lambda v: f"quantization {v}",
+    )
+
+    def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, object]]:
+        entries = super().manifest_parameters(context)
+        # BF16 cores without a quantization entry must remain eligible for weight reuse.
+        if self.quantization == "bf16":
+            return [entry for entry in entries if entry[0] != "quantization"]
+        return entries
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        base = super().adjust_weights_bytes(weights_bytes, context)
+        return base - _MXFP8_WEIGHT_SAVINGS if self.quantization == "mxfp8" else base
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        costs = super().adjust_rank_costs(costs, context)
+        if self.quantization == "bf16":
+            return costs
+        # Budget a BF16-sized input to the widest projection. Warmup sizes the shared pool from b12x plans.
+        output_tokens = max(r.area for r in self.resolutions.parsed()) // PATCH_STRIDE**2
+        image_tokens = output_tokens + VISION_MAX_IMAGES * max(output_tokens, MAX_REF_LATENT_TOKENS)
+        workspace = max(image_tokens, STORED_PROMPT_TOKENS) * 4 * _DIT_WIDTH * 2
+        return replace(costs, graph_bytes=costs.graph_bytes + workspace)
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
