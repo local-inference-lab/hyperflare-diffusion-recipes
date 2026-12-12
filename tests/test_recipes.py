@@ -123,7 +123,12 @@ def test_recipe_catalog_resolution_and_parameters():
     assert zimage.recipe.tensor_parallel == (1,)
     assert isinstance(zimage.recipe.parameters, ZImageTurboParameters)
     assert zimage.recipe.parameters.steps == 8
+    assert zimage.recipe.parameters.quantization == "bf16"
     assert zimage.recipe.parameters.prompt_encoder == PROMPT_ENCODER_JINJA
+
+    bad_z_quant = ZImageTurboParameters(quantization="fp4")
+    with pytest.raises(UsageError, match="quantization"):
+        bad_z_quant.validate(ParameterContext(recipe=zimage.recipe, checkpoint=zimage.checkpoint))
 
     bad_minimax = MiniMaxH3ImageParameters(steps=4)
     with pytest.raises(UsageError, match="fixed 6-step PDD"):
@@ -151,7 +156,11 @@ def test_recipe_catalog_resolution_and_parameters():
         ),
         (
             ["export", "z-image-turbo", "--help"],
-            ("Tongyi-MAI/Z-Image-Turbo", "--resolutions", "--steps", "--max-text-tokens"),
+            ("Tongyi-MAI/Z-Image-Turbo", "--resolutions", "--steps", "--max-text-tokens", "--quantization"),
+        ),
+        (
+            ["export", "qwen-image-2.1-turbo", "--help"],
+            ("Qwen/Qwen-Image-2.1-Turbo", "--resolutions", "--steps", "--max-text-tokens", "--quantization"),
         ),
     ],
 )
@@ -727,3 +736,162 @@ def test_diffusion_recipes_declare_weights_cover_active_parameters():
         excluded_tensors=mm_excluded_without_denoisers,
     )
 
+
+
+def test_z_image_turbo_mxfp8_predicate_and_bootstrap_wiring(monkeypatch, tmp_path):
+    """Z-Image-Turbo MXFP8 quantization selects block attention/FFN linears and wires pool metadata."""
+    from types import SimpleNamespace
+    import torch.nn as nn
+
+    from hyperflare_diffusion_recipes.components import mxfp8 as mxfp8_mod
+    from hyperflare_diffusion_recipes.recipes.z_image_turbo import bootstrap as z_boot
+    from hyperflare_diffusion_recipes.recipes.z_image_turbo.recipe import ZImageTurboParameters
+
+    transformer = ZImageTransformer2DModel(
+        all_patch_size=(2,),
+        all_f_patch_size=(1,),
+        in_channels=16,
+        dim=128,
+        n_layers=2,
+        n_refiner_layers=1,
+        n_heads=4,
+        n_kv_heads=4,
+        cap_feat_dim=64,
+        axes_dims=[8, 12, 12],
+        axes_lens=[16, 16, 16],
+    )
+    selected = sorted(
+        name
+        for name, mod in transformer.named_modules()
+        if isinstance(mod, nn.Linear) and z_boot.is_z_image_quantized_linear_name(name)
+    )
+    # 2 main layers + 1 noise_refiner + 1 context_refiner = 4 blocks x 7 projections (q,k,v,out,w1,w2,w3).
+    assert len(selected) == 28
+    assert all(
+        name.startswith(("layers.", "noise_refiner.", "context_refiner."))
+        and not name.endswith("adaLN_modulation.0")
+        for name in selected
+    )
+    for excluded in ("all_x_embedder.2-1", "all_final_layer.2-1.linear", "t_embedder.mlp.0", "cap_embedder.1"):
+        assert not z_boot.is_z_image_quantized_linear_name(excluded)
+
+    qwen3 = Qwen3Model(
+        Qwen3Config(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+        )
+    )
+    vae = AutoencoderKL(
+        in_channels=3,
+        out_channels=3,
+        down_block_types=("DownEncoderBlock2D",),
+        up_block_types=("UpDecoderBlock2D",),
+        block_out_channels=(8,),
+        layers_per_block=1,
+        latent_channels=16,
+        norm_num_groups=4,
+    )
+
+    class _FakePool:
+        def __init__(self, device, *, initial_bytes, core_storage=None):
+            self.device = device
+            self.nbytes = int(initial_bytes)
+            self.buffer = torch.empty((256,), dtype=torch.uint8)
+            self.core_storage = core_storage
+
+    recorded: dict[str, object] = {}
+
+    def _fake_quantize(module, *, workspace_pool, predicate=None, core_storage=None):
+        del workspace_pool, core_storage
+        matched = [
+            name
+            for name, mod in module.named_modules()
+            if isinstance(mod, nn.Linear)
+            and mod.in_features % 32 == 0
+            and (predicate is None or predicate(name, mod))
+        ]
+        recorded["matched"] = matched
+        return len(matched)
+
+    def _fake_prepare_diffusion_model(**kwargs):
+        recorded["prepare_kwargs"] = kwargs
+        if recorded.get("force_realloc"):
+            kwargs["extra_resources"][-1].buffer = torch.empty((512,), dtype=torch.uint8)
+        return SimpleNamespace(memory_report={})
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _dev: None)
+    monkeypatch.setattr(mxfp8_mod, "MXFP8WorkspacePool", _FakePool)
+    monkeypatch.setattr(mxfp8_mod, "quantize_module_linears_to_mxfp8", _fake_quantize)
+    monkeypatch.setattr(z_boot, "prepare_diffusion_frontend_and_assets", lambda *_a, **_kw: ({}, {}))
+    monkeypatch.setattr(z_boot, "prepare_diffusion_model", _fake_prepare_diffusion_model)
+
+    bf16_cfg = z_boot.PreparationConfig(
+        parameters=ZImageTurboParameters(
+            resolutions=ZImageTurboParameters().resolutions.__class__(
+                catalog="256x256", spatial_multiple=16, min_side=256, max_side=2048
+            ),
+            quantization="bf16",
+        ),
+    )
+    bf16_prepared = z_boot.prepare_from_modules(
+        text_encoder=qwen3,
+        transformer=transformer,
+        vae=vae,
+        tokenizer_dir=tmp_path,
+        config=bf16_cfg,
+    )
+    assert bf16_prepared.memory_report["quantization"] == "bf16"
+    assert "matched" not in recorded
+    assert recorded["prepare_kwargs"]["identity"] is None
+    assert recorded["prepare_kwargs"]["zero_ranges_extra"] == ()
+
+    mxfp8_cfg = z_boot.PreparationConfig(
+        parameters=ZImageTurboParameters(
+            resolutions=ZImageTurboParameters().resolutions.__class__(
+                catalog="256x256", spatial_multiple=16, min_side=256, max_side=2048
+            ),
+            quantization="mxfp8",
+        ),
+    )
+    mxfp8_prepared = z_boot.prepare_from_modules(
+        text_encoder=qwen3,
+        transformer=transformer,
+        vae=vae,
+        tokenizer_dir=tmp_path,
+        config=mxfp8_cfg,
+    )
+    assert mxfp8_prepared.memory_report["quantization"] == "mxfp8"
+    assert mxfp8_prepared.memory_report["mxfp8_quantized_linears"] == len(recorded["matched"]) > 0
+    assert mxfp8_prepared.memory_report["mxfp8_workspace_bytes"] >= (4 << 20)
+    prep_kw = recorded["prepare_kwargs"]
+    assert prep_kw["identity"] is not None
+    assert len(prep_kw["zero_ranges_extra"]) == 1
+    assert isinstance(prep_kw["extra_resources"][-1], _FakePool)
+    assert prep_kw["zero_ranges_extra"][0] is prep_kw["extra_resources"][-1].buffer
+
+    # Fail closed if warmup reallocates the workspace buffer.
+    recorded["force_realloc"] = True
+    with pytest.raises(RuntimeError, match="reallocated"):
+        z_boot.prepare_from_modules(
+            text_encoder=qwen3,
+            transformer=transformer,
+            vae=vae,
+            tokenizer_dir=tmp_path,
+            config=mxfp8_cfg,
+        )
+
+    # Fail closed if zero linears match quantization.
+    recorded["force_realloc"] = False
+    monkeypatch.setattr(mxfp8_mod, "quantize_module_linears_to_mxfp8", lambda *_a, **_kw: 0)
+    with pytest.raises(ValueError, match="matched zero"):
+        z_boot.prepare_from_modules(
+            text_encoder=qwen3,
+            transformer=transformer,
+            vae=vae,
+            tokenizer_dir=tmp_path,
+            config=mxfp8_cfg,
+        )

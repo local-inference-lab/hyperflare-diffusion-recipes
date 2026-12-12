@@ -2187,3 +2187,59 @@ def test_cosmos3_omni_mxfp8_native_flare_serve(tmp_path: Path):
         f"flare run did not exit cleanly on SIGTERM (code {server_proc.returncode})\n"
         f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     )
+
+
+def test_cosmos3_denoiser_uses_additive_float_sdpa_key_mask(monkeypatch):
+    """Cosmos3DistilledDenoiser passes a zero-copy additive float key mask rather than bool to SDPA."""
+    import torch.nn.functional as F
+
+    transformer = _tiny_cosmos3_transformer(dtype=torch.float32).eval()
+    denoiser = Cosmos3DistilledDenoiser(
+        transformer,
+        width=32,
+        height=16,
+        text_seq_len=12,
+        vae_spatial_compression=4,
+    ).eval()
+
+    captured_masks: list[tuple[torch.dtype, tuple[int, ...], tuple[int, ...], torch.Tensor]] = []
+    orig_sdpa = F.scaled_dot_product_attention
+
+    def spy_sdpa(query, key, value, attn_mask=None, **kwargs):
+        if attn_mask is not None:
+            captured_masks.append((attn_mask.dtype, tuple(attn_mask.shape), tuple(attn_mask.stride()), attn_mask.detach().clone()))
+        return orig_sdpa(query, key, value, attn_mask=attn_mask, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", spy_sdpa)
+    torch.manual_seed(11)
+    latents = torch.randn(1, denoiser.patch_tokens, denoiser.patch_dim, dtype=torch.float32)
+    prefix_kv = torch.randn(
+        1, 12, transformer.config.num_hidden_layers, 2, transformer.config.num_key_value_heads, transformer.config.head_dim
+    )
+    text_length = torch.tensor([5], dtype=torch.int32)
+    step_index = torch.tensor([0], dtype=torch.int32)
+
+    with torch.no_grad():
+        vel_additive = denoiser.predict_velocity(latents, prefix_kv, step_index, text_length=text_length)
+
+    assert len(captured_masks) == transformer.config.num_hidden_layers
+    for mask_dtype, mask_shape, mask_stride, mask_tensor in captured_masks:
+        assert mask_dtype == latents.dtype
+        assert mask_dtype != torch.bool
+        assert mask_shape == (1, 1, denoiser.patch_tokens, 12 + denoiser.patch_tokens)
+        assert mask_stride[2] == 0, "query axis must be a zero-copy broadcast view"
+        row = mask_tensor[0, 0, 0]
+        assert torch.all(row[:5] == 0.0)
+        assert torch.all(torch.isneginf(row[5:12]))
+        assert torch.all(row[12:] == 0.0)
+
+    def bool_mask_sdpa(query, key, value, attn_mask=None, **kwargs):
+        if attn_mask is not None:
+            attn_mask = attn_mask == 0.0
+        return orig_sdpa(query, key, value, attn_mask=attn_mask, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", bool_mask_sdpa)
+    with torch.no_grad():
+        vel_bool = denoiser.predict_velocity(latents, prefix_kv, step_index, text_length=text_length)
+
+    torch.testing.assert_close(vel_additive, vel_bool, atol=1e-6, rtol=1e-6)

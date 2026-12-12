@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
-from ignition.parameters import ParameterScope, RecipeParameters, param
+from ignition.errors import UsageError
+from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, param
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
@@ -33,6 +34,8 @@ LATENT_CHANNELS = 16
 TEXT_EMBED_DIM = 2560
 DEFAULT_MAX_TEXT_TOKENS = 512
 MAX_TEXT_TOKENS = 1024
+DEFAULT_QUANTIZATION = "bf16"
+QUANTIZATION_CHOICES: tuple[str, ...] = ("bf16", "mxfp8")
 
 # Exact safetensors bytes in Tongyi-MAI/Z-Image-Turbo:
 # text_encoder (8,044,982,000) + transformer (24,619,690,888) + vae (167,666,902).
@@ -102,6 +105,19 @@ class ZImageTurboParameters(RecipeParameters):
         scope=ParameterScope.COMBINE,
     )
     # ZImagePipeline formats prompts with Qwen3's chat template (add_generation_prompt=True, enable_thinking=True).
+    quantization: str = param(
+        DEFAULT_QUANTIZATION,
+        flag="--quantization",
+        group="diffusion options",
+        metavar="MODE",
+        choices=QUANTIZATION_CHOICES,
+        manifest_key="quantization",
+        dict_key="quantization",
+        scope=ParameterScope.COMBINE,
+        repro_always=True,
+        help="transformer block linear weight format: bf16 (default) or mxfp8",
+        status_label=lambda v: f"quantization {v}",
+    )
     prompt_encoder: str = param(
         PROMPT_ENCODER_JINJA,
         cli=False,
@@ -109,6 +125,13 @@ class ZImageTurboParameters(RecipeParameters):
         dict_key="prompt_encoder",
         scope=ParameterScope.COMBINE,
     )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.quantization not in QUANTIZATION_CHOICES:
+            raise UsageError(
+                f"z-image-turbo quantization must be one of {QUANTIZATION_CHOICES}, got {self.quantization!r}"
+            )
 
 
 def prepare(

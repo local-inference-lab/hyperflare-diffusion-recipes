@@ -420,6 +420,7 @@ def test_recipe_declaration_parameters_and_planning():
     assert isinstance(params, QwenImage21Parameters)
     assert params.steps == DEFAULT_STEPS == 8
     assert params.max_text_tokens == DEFAULT_MAX_TEXT_TOKENS == 256
+    assert params.quantization == "bf16"
     assert params.prompt_encoder == PROMPT_ENCODER_JINJA
     parsed_res = params.resolutions.parsed()
     assert [r.label for r in parsed_res] == [
@@ -447,6 +448,10 @@ def test_recipe_declaration_parameters_and_planning():
     bad_encoder = QwenImage21Parameters(prompt_encoder=PROMPT_ENCODER_RAW_TEXT)
     with pytest.raises(UsageError, match="PROMPT_JINJA"):
         bad_encoder.validate(ParameterContext(recipe=RECIPE, checkpoint=turbo))
+
+    bad_quant = QwenImage21Parameters(quantization="int4")
+    with pytest.raises(UsageError, match="quantization"):
+        bad_quant.validate(ParameterContext(recipe=RECIPE, checkpoint=turbo))
 
     # Zero-KV single-GPU planning succeeds on a 96 GiB GPU.
     gpu = Gpu(
@@ -1413,3 +1418,245 @@ def test_qwen_image_21_e2e_export_inspect_and_native_flare_serve(tmp_path: Path)
         f"flare run did not exit cleanly on SIGTERM (code {server_proc.returncode})\n"
         f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     )
+
+
+def test_qwen_image_21_denoiser_uses_additive_float_sdpa_key_mask(monkeypatch):
+    """QwenImage21Denoiser passes a zero-copy additive float key mask rather than bool to SDPA."""
+    import torch.nn.functional as F
+
+    transformer = QwenImage21Transformer2DModel(
+        patch_size=1,
+        in_channels=16,
+        out_channels=16,
+        num_layers=2,
+        attention_head_dim=32,
+        num_attention_heads=2,
+        context_in_dim=32,
+        mlp_ratio=2,
+        axes_dims_rope=(8, 12, 12),
+    ).eval()
+    denoiser = QwenImage21Denoiser(
+        transformer,
+        width=64,
+        height=64,
+        max_text_tokens=16,
+        drop_idx=4,
+        num_steps=2,
+        sample_sigmas=(1.0, 0.5),
+        vae_spatial_compression=16,
+    ).eval()
+
+    captured_masks: list[tuple[torch.dtype, tuple[int, ...], tuple[int, ...], torch.Tensor]] = []
+    orig_sdpa = F.scaled_dot_product_attention
+
+    def spy_sdpa(query, key, value, attn_mask=None, **kwargs):
+        if attn_mask is not None:
+            captured_masks.append((attn_mask.dtype, tuple(attn_mask.shape), tuple(attn_mask.stride()), attn_mask.detach().clone()))
+        return orig_sdpa(query, key, value, attn_mask=attn_mask, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", spy_sdpa)
+    torch.manual_seed(7)
+    latents = torch.randn(1, denoiser.num_image_tokens, denoiser.latent_channels, dtype=torch.float32)
+    prefix_kv = torch.randn(
+        1, 16, len(transformer.transformer_blocks), 2, transformer.config.num_attention_heads, transformer.config.attention_head_dim
+    )
+    text_length = torch.tensor([9], dtype=torch.int32)  # effective prefix len = 9 - 4 = 5
+
+    with torch.no_grad():
+        vel_additive = denoiser.predict_velocity(latents, prefix_kv, 0, text_length=text_length)
+
+    assert len(captured_masks) == len(transformer.transformer_blocks)
+    for mask_dtype, mask_shape, mask_stride, mask_tensor in captured_masks:
+        assert mask_dtype == latents.dtype
+        assert mask_dtype != torch.bool
+        assert mask_shape == (1, 1, denoiser.num_image_tokens, 16 + denoiser.num_image_tokens)
+        assert mask_stride[2] == 0, "query axis must be a zero-copy broadcast view"
+        row = mask_tensor[0, 0, 0]
+        assert torch.all(row[:5] == 0.0)
+        assert torch.all(torch.isneginf(row[5:16]))
+        assert torch.all(row[16:] == 0.0)
+
+    # Verify exact numerical parity against boolean-mask SDPA.
+    def bool_mask_sdpa(query, key, value, attn_mask=None, **kwargs):
+        if attn_mask is not None:
+            attn_mask = attn_mask == 0.0
+        return orig_sdpa(query, key, value, attn_mask=attn_mask, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", bool_mask_sdpa)
+    with torch.no_grad():
+        vel_bool = denoiser.predict_velocity(latents, prefix_kv, 0, text_length=text_length)
+
+    torch.testing.assert_close(vel_additive, vel_bool, atol=1e-6, rtol=1e-6)
+
+
+def test_qwen_image_21_mxfp8_predicate_and_bootstrap_wiring(monkeypatch, tmp_path):
+    """Qwen-Image-2.1 MXFP8 quantization selects block attention/SwiGLU linears and wires pool metadata."""
+    from types import SimpleNamespace
+    import torch.nn as nn
+
+    from hyperflare_diffusion_recipes.components import mxfp8 as mxfp8_mod
+    from hyperflare_diffusion_recipes.recipes.qwen_image_21 import bootstrap as q_boot
+    from hyperflare_diffusion_recipes.recipes.qwen_image_21.recipe import QwenImage21Parameters
+
+    transformer = QwenImage21Transformer2DModel(
+        patch_size=1,
+        in_channels=64,
+        out_channels=64,
+        num_layers=2,
+        attention_head_dim=32,
+        num_attention_heads=4,
+        context_in_dim=128,
+        mlp_ratio=3,
+        axes_dims_rope=(8, 12, 12),
+    )
+    selected = sorted(
+        name
+        for name, mod in transformer.named_modules()
+        if isinstance(mod, nn.Linear) and q_boot.is_qwen_image_21_quantized_linear_name(name)
+    )
+    # 2 transformer blocks x 7 projections (to_q, to_k, to_v, to_out.0, img_mlp.{proj,out,gate_layer}).
+    assert len(selected) == 14
+    assert all(name.startswith("transformer_blocks.") for name in selected)
+    for excluded in (
+        "time_text_embed.timestep_embedder.linear_1",
+        "txt_in.in_layer",
+        "img_in",
+        "modulation.1",
+        "norm_out.linear",
+        "proj_out",
+    ):
+        assert not q_boot.is_qwen_image_21_quantized_linear_name(excluded)
+
+    qwen3_vl = Qwen3VLForConditionalGeneration(
+        Qwen3VLConfig(
+            text_config={
+                "vocab_size": 64,
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "head_dim": 32,
+                "rope_scaling": {"mrope_section": [4, 6, 6]},
+            },
+            vision_config={
+                "depth": 1,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_heads": 2,
+                "out_hidden_size": 128,
+            },
+        )
+    )
+    vae = AutoencoderKLQwenImage21(
+        base_dim=8,
+        z_dim=64,
+        dim_mult=[1, 1],
+        num_res_blocks=1,
+        temperal_downsample=[False],
+        patch_size=2,
+    )
+
+    class _FakePool:
+        def __init__(self, device, *, initial_bytes, core_storage=None):
+            self.device = device
+            self.nbytes = int(initial_bytes)
+            self.buffer = torch.empty((256,), dtype=torch.uint8)
+            self.core_storage = core_storage
+
+    recorded: dict[str, object] = {}
+
+    def _fake_quantize(module, *, workspace_pool, predicate=None, core_storage=None):
+        del workspace_pool, core_storage
+        matched = [
+            name
+            for name, mod in module.named_modules()
+            if isinstance(mod, nn.Linear)
+            and mod.in_features % 32 == 0
+            and (predicate is None or predicate(name, mod))
+        ]
+        recorded["matched"] = matched
+        return len(matched)
+
+    def _fake_prepare_diffusion_model(**kwargs):
+        recorded["prepare_kwargs"] = kwargs
+        if recorded.get("force_realloc"):
+            kwargs["extra_resources"][-1].buffer = torch.empty((512,), dtype=torch.uint8)
+        return SimpleNamespace(memory_report={})
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _dev: None)
+    monkeypatch.setattr(mxfp8_mod, "MXFP8WorkspacePool", _FakePool)
+    monkeypatch.setattr(mxfp8_mod, "quantize_module_linears_to_mxfp8", _fake_quantize)
+    monkeypatch.setattr(q_boot, "prepare_diffusion_frontend_and_assets", lambda *_a, **_kw: ({}, {}))
+    monkeypatch.setattr(q_boot, "prepare_diffusion_model", _fake_prepare_diffusion_model)
+
+    bf16_cfg = q_boot.PreparationConfig(
+        parameters=QwenImage21Parameters(
+            resolutions=DiffusionResolutionsParameters(
+                catalog="256x256", spatial_multiple=32, min_side=256, max_side=2048
+            ),
+            quantization="bf16",
+        ),
+    )
+    bf16_prepared = q_boot.prepare_from_modules(
+        text_encoder=qwen3_vl,
+        transformer=transformer,
+        vae=vae,
+        tokenizer_dir=tmp_path,
+        config=bf16_cfg,
+        drop_idx=4,
+    )
+    assert bf16_prepared.memory_report["quantization"] == "bf16"
+    assert "matched" not in recorded
+    assert recorded["prepare_kwargs"]["identity"] is None
+    assert recorded["prepare_kwargs"]["zero_ranges_extra"] == ()
+
+    mxfp8_cfg = q_boot.PreparationConfig(
+        parameters=QwenImage21Parameters(
+            resolutions=DiffusionResolutionsParameters(
+                catalog="256x256", spatial_multiple=32, min_side=256, max_side=2048
+            ),
+            quantization="mxfp8",
+        ),
+    )
+    mxfp8_prepared = q_boot.prepare_from_modules(
+        text_encoder=qwen3_vl,
+        transformer=transformer,
+        vae=vae,
+        tokenizer_dir=tmp_path,
+        config=mxfp8_cfg,
+        drop_idx=4,
+    )
+    assert mxfp8_prepared.memory_report["quantization"] == "mxfp8"
+    assert mxfp8_prepared.memory_report["mxfp8_quantized_linears"] == 14
+    assert mxfp8_prepared.memory_report["mxfp8_workspace_bytes"] >= (4 << 20)
+    prep_kw = recorded["prepare_kwargs"]
+    assert prep_kw["identity"] is not None
+    assert len(prep_kw["zero_ranges_extra"]) == 1
+    assert isinstance(prep_kw["extra_resources"][-1], _FakePool)
+    assert prep_kw["zero_ranges_extra"][0] is prep_kw["extra_resources"][-1].buffer
+
+    # Fail closed if warmup reallocates the workspace buffer.
+    recorded["force_realloc"] = True
+    with pytest.raises(RuntimeError, match="reallocated"):
+        q_boot.prepare_from_modules(
+            text_encoder=qwen3_vl,
+            transformer=transformer,
+            vae=vae,
+            tokenizer_dir=tmp_path,
+            config=mxfp8_cfg,
+            drop_idx=4,
+        )
+
+    # Fail closed if zero linears match quantization.
+    recorded["force_realloc"] = False
+    monkeypatch.setattr(mxfp8_mod, "quantize_module_linears_to_mxfp8", lambda *_a, **_kw: 0)
+    with pytest.raises(ValueError, match="matched zero"):
+        q_boot.prepare_from_modules(
+            text_encoder=qwen3_vl,
+            transformer=transformer,
+            vae=vae,
+            tokenizer_dir=tmp_path,
+            config=mxfp8_cfg,
+            drop_idx=4,
+        )
