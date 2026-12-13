@@ -52,8 +52,63 @@ _DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
 )
 
 
+# The 50 packed blocks and two text refiners use four attention matrices
+# and three SwiGLU matrices. Only packed blocks project the timestep to
+# six modulation vectors for each of three modalities. All axes tile 128.
+_PROJECTION_ELEMENTS = 5376 * (52 * (4 * 56 * 128 + 3 * 14336) + 50 * 6 * 3 * 2688)
+_MXFP8_SAVINGS = _PROJECTION_ELEMENTS // 32 * (64 - 33)
+QUANTIZATION_CHOICES = ("bf16", "mxfp8")
+
+
 @dataclass(frozen=True)
-class MiniMaxH3ImageParameters(RecipeParameters):
+class _ProjectionParameters(RecipeParameters):
+    """Precision and storage of the unsharded MiniMax denoiser projections."""
+
+    quantization: str = param(
+        "bf16",
+        flag="--quantization",
+        group="diffusion options",
+        choices=QUANTIZATION_CHOICES,
+        scope=ParameterScope.TARGET_WEIGHT,
+        help="attention, SwiGLU and block modulation precision (mxfp8 requires one rank)",
+        status_label=lambda v: None if v == "bf16" else f"quantization {v}",
+    )
+
+    def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, object]]:
+        entries = super().manifest_parameters(context)
+        # Preserve the weight-reuse key of BF16 cores without a precision entry.
+        if self.quantization == "bf16":
+            return [entry for entry in entries if entry[0] != "quantization"]
+        return entries
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict[str, object]:
+        result = super().to_dict(context)
+        if self.quantization == "bf16":
+            result.pop("quantization")
+        return result
+
+    def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
+        sizes = super().filter_world_sizes(world_sizes, context)
+        return tuple(size for size in sizes if size == 1) if self.quantization == "mxfp8" else sizes
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        base = super().adjust_weights_bytes(weights_bytes, context)
+        return base - _MXFP8_SAVINGS if self.quantization == "mxfp8" else base
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        from dataclasses import replace
+
+        costs = super().adjust_rank_costs(costs, context)
+        if self.quantization == "bf16":
+            return costs
+        # Budget a BF16 input to the widest projection. Plans size the shared workspace before capture.
+        patches = max(r.area for r in self.resolutions.parsed()) // CANVAS_MULTIPLE**2
+        workspace = (self.max_text_tokens + patches) * 14336 * 2
+        return replace(costs, graph_bytes=costs.graph_bytes + workspace)
+
+
+@dataclass(frozen=True)
+class MiniMaxH3ImageParameters(_ProjectionParameters):
     """Preparation parameters for MiniMax-H3-Image text-to-image serving."""
 
     resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
@@ -102,6 +157,12 @@ class MiniMaxH3ImageParameters(RecipeParameters):
             raise UsageError(
                 f"minimax-h3-image uses a fixed {FIXED_PDD_STEPS}-step PDD schedule, got {self.steps}"
             )
+        if self.quantization not in QUANTIZATION_CHOICES:
+            raise UsageError(f"minimax-h3-image quantization must be one of {QUANTIZATION_CHOICES}")
+        if self.quantization == "mxfp8" and (
+            context.world_size not in (None, 1) or self.tensor_parallel not in (None, 1)
+        ):
+            raise UsageError("minimax-h3-image MXFP8 requires one rank")
         if self.prompt_encoder != PROMPT_ENCODER_RAW_TEXT:
             raise UsageError(
                 f"minimax-h3-image requires prompt_encoder={PROMPT_ENCODER_RAW_TEXT!r}, got {self.prompt_encoder!r}"
@@ -163,6 +224,7 @@ RECIPE = Recipe(
         prefill_chunk=DEFAULT_MAX_TEXT_TOKENS,
     ),
     ranks=MappingProxyType(
+        {1: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30)} |
         {
             2: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30),
             4: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30),
