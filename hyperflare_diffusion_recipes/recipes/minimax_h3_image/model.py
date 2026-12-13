@@ -26,6 +26,7 @@ from diffusers.models.autoencoders.autoencoder_kl_minimax_h3_image import Autoen
 from diffusers.models.transformers.transformer_minimax_h3_image import (
     MINIMAX_H3_MODALITY_NUM,
     MiniMaxH3ImageTransformer2DModel,
+    _apply_rotary_emb,
 )
 from diffusers.modular_pipelines.minimax_h3_image.before_denoise import (
     _frame_position_grid,
@@ -314,19 +315,50 @@ class MiniMaxH3ImageDenoiser(nn.Module):
 
     def _select_position_ids(
         self,
+        batch: int,
         image_width: torch.Tensor | None,
         image_height: torch.Tensor | None,
     ) -> torch.Tensor:
+        selected = self.base_position_ids.expand(batch, -1, -1)
         if len(self.resolutions) == 1 or image_width is None or image_height is None:
-            return self.base_position_ids
-        w = image_width.to(device=self.resolution_widths.device, dtype=torch.int32).reshape(1)
-        h = image_height.to(device=self.resolution_heights.device, dtype=torch.int32).reshape(1)
+            return selected
+        w = image_width.to(self.resolution_widths).reshape(-1, 1)
+        h = image_height.to(self.resolution_heights).reshape(-1, 1)
         matches = (self.resolution_widths == w) & (self.resolution_heights == h)
-        # Fall back to index 0 if no entry matches; select without host sync.
-        selected = self.base_position_ids
         for idx in range(1, len(self.resolutions)):
-            selected = torch.where(matches[idx], self.position_ids_table[idx], selected)
+            selected = torch.where(matches[:, idx, None, None], self.position_ids_table[idx], selected)
         return selected
+
+    @staticmethod
+    def _batched_block(block, hidden, temb, indices, rotary_emb, mask):
+        # Diffusers shares one packed layout across the batch. Flatten only for
+        # per-token modulation and RoPE; attention must see independent documents.
+        batch, length, _ = hidden.shape
+        shift, scale, gate, ff_shift, ff_scale, ff_gate = block.adaln_proj(temb)
+
+        def tokens(table):
+            return table.index_select(0, indices).view(batch, length, -1)
+
+        x = block.norm1(hidden) * (1.0 + tokens(scale)) + tokens(shift)
+        attn = block.attn
+        if attn.fused_projections:
+            q, k, v = attn.to_qkv(x).chunk(3, dim=-1)
+        else:
+            q, k, v = attn.to_q(x), attn.to_k(x), attn.to_v(x)
+
+        def rotate(projected, norm):
+            heads = norm(projected.view(1, batch * length, -1, attn.head_dim))
+            rotated = _apply_rotary_emb(heads, *rotary_emb)
+            return rotated.view(batch, length, -1, attn.head_dim).transpose(1, 2)
+
+        output = F.scaled_dot_product_attention(
+            rotate(q, attn.norm_q), rotate(k, attn.norm_k),
+            v.unflatten(-1, (-1, attn.head_dim)).transpose(1, 2), attn_mask=mask,
+        )
+        output = attn.to_out[1](attn.to_out[0](output.transpose(1, 2).flatten(2)))
+        hidden = hidden + tokens(gate) * output
+        x = block.norm2(hidden) * (1.0 + tokens(ff_scale)) + tokens(ff_shift)
+        return hidden + tokens(ff_gate) * block.ff(x)
 
     def predict_velocity(
         self,
@@ -348,29 +380,26 @@ class MiniMaxH3ImageDenoiser(nn.Module):
                 f"expected prompt_embeds of shape (B, {self.text_seq_len}, text_dim), got {tuple(prompt_embeds.shape)}"
             )
 
+        batch = latents.shape[0]
         idx = (
-            torch.full((1,), step_index, dtype=torch.long, device=self.pdd_weights.device)
+            torch.full((batch,), step_index, dtype=torch.long, device=self.pdd_weights.device)
             if isinstance(step_index, int)
-            else step_index.to(device=self.pdd_weights.device, dtype=torch.long).reshape(1)
+            else step_index.to(device=self.pdd_weights.device, dtype=torch.long).reshape(-1).expand(batch)
         )
         timestep = self.schedule.timestep_at(idx)
 
-        position_ids = self._select_position_ids(image_width, image_height)
+        position_ids = self._select_position_ids(batch, image_width, image_height)
         attention_mask = None
         if text_length is not None:
             # Place image rotary time at the live prompt length and mask right-padded text positions.
-            live_len = text_length.to(device=position_ids.device, dtype=torch.long).reshape(1)
-            img_time = live_len.to(torch.float32).expand(self.num_image_tokens)
-            pos_t = torch.cat((position_ids[: self.text_seq_len, 0], img_time), dim=0)
-            position_ids = torch.stack((pos_t, position_ids[:, 1], position_ids[:, 2]), dim=-1)
-            text_valid = self.text_indices < live_len
-            valid_keys = torch.cat(
-                (text_valid, torch.ones((self.num_image_tokens,), dtype=torch.bool, device=position_ids.device)),
-                dim=0,
-            )
-            attention_mask = valid_keys.view(1, 1, 1, self.sequence_length)
+            live_len = text_length.to(self.text_indices).reshape(-1, 1).expand(batch, 1)
+            img_time = live_len.float().expand(batch, self.num_image_tokens)
+            pos_t = torch.cat((position_ids[:, : self.text_seq_len, 0], img_time), dim=1)
+            position_ids = torch.stack((pos_t, position_ids[:, :, 1], position_ids[:, :, 2]), dim=-1)
+            valid_keys = F.pad(self.text_indices < live_len, (0, self.num_image_tokens), value=True)
+            attention_mask = valid_keys.view(batch, 1, 1, self.sequence_length)
 
-        rotary_emb = self.transformer.rope(position_ids)
+        rotary_emb = self.transformer.rope(position_ids.flatten(0, 1))
 
         proj_in_dtype = self.transformer.proj_in.weight.dtype
         context_dtype = self.transformer.context_embedder.weight.dtype
@@ -383,6 +412,22 @@ class MiniMaxH3ImageDenoiser(nn.Module):
         time_dtype = self.transformer.time_embedder.linear_1.weight.dtype
         temb = self.transformer.time_proj(timestep)
         temb = self.transformer.time_embedder(temb.to(time_dtype))
+
+        if batch > 1:
+            rows = torch.arange(batch, device=idx.device)
+            indices = (rows[:, None] * MINIMAX_H3_MODALITY_NUM + self.adaln_indices).flatten()
+            for block in self.transformer.transformer_blocks:
+                hidden_states = self._batched_block(block, hidden_states, temb, indices, rotary_emb, attention_mask)
+
+            images = hidden_states[:, self.text_seq_len:]
+            # norm_out broadcasts its indexed modulation along the leading axis.
+            normed = self.transformer.norm_out(images.transpose(0, 1), temb, rows).transpose(0, 1)
+            weights = self.pdd_weights.index_select(0, idx)
+            biases = self.pdd_biases.index_select(0, idx)
+            return torch.baddbmm(
+                biases.unsqueeze(1), normed.to(weights.dtype),
+                weights.transpose(1, 2),
+            )
 
         for block in self.transformer.transformer_blocks:
             hidden_states = block(hidden_states, temb, self.adaln_indices, rotary_emb, attention_mask)

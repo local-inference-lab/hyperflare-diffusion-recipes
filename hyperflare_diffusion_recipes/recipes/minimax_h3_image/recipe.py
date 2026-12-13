@@ -9,15 +9,17 @@ memory planning run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from ignition import parameters
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
 from ignition.errors import UsageError
 from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, param
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
+    DENOISE_BATCH_CAPACITIES,
     PROMPT_ENCODER_RAW_TEXT,
     DiffusionResolutionsParameters,
     estimate_diffusion_state_row_bytes,
@@ -33,6 +35,52 @@ TEXT_EMBED_DIM = 5120
 TEXT_ENCODER_LAYER = 50
 MAX_SEQUENCE_LENGTH = 4096
 DEFAULT_MAX_TEXT_TOKENS = 512
+
+
+@dataclass(frozen=True)
+class DenoiseBatchParameters(parameters.ParameterGroup):
+    """Capture single-rank denoising graphs up to the requested batch capacity."""
+
+    max_denoise_batch: int = param(
+        1,
+        flag="--max-denoise-batch",
+        group="diffusion options",
+        value_type=int,
+        choices=DENOISE_BATCH_CAPACITIES,
+        scope=ParameterScope.COMBINE,
+        help="largest denoise batch to capture, up to --max-concurrency (above 1 requires a single GPU)",
+        status_label=lambda v: f"max denoise batch {v}" if v > 1 else None,
+    )
+
+    def validate(self, context: ParameterContext) -> None:
+        batch = self.max_denoise_batch
+        if type(batch) is not int or batch not in DENOISE_BATCH_CAPACITIES:
+            raise UsageError(f"--max-denoise-batch must be one of {DENOISE_BATCH_CAPACITIES}")
+        if batch > context.root.max_concurrency:
+            raise UsageError("--max-denoise-batch cannot exceed --max-concurrency")
+        if batch > 1 and (context.world_size not in (None, 1) or context.root.tensor_parallel not in (None, 1)):
+            raise UsageError("--max-denoise-batch above 1 requires a single GPU")
+
+    def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
+        return tuple(n for n in world_sizes if n == 1) if self.max_denoise_batch > 1 else world_sizes
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        if self.max_denoise_batch == 1:
+            return costs
+        # Serialized graphs share peak scratch. Each request retains just one state row.
+        params = context.root
+        patches = max(r.area for r in params.resolutions.parsed()) // CANVAS_MULTIPLE**2
+        row_bytes = estimate_diffusion_state_row_bytes(
+            prompt_shape=(params.max_text_tokens, TEXT_EMBED_DIM), latent_shape=(patches, _PATCH_DIM)
+        )
+        return replace(costs, state_row_bytes=row_bytes, graph_bytes=costs.graph_bytes * self.max_denoise_batch)
+
+    def manifest_parameters(self, context: ParameterContext):
+        return super().manifest_parameters(context) if self.max_denoise_batch > 1 else []
+
+    def to_dict(self, context: ParameterContext | None = None):
+        return super().to_dict(context) if self.max_denoise_batch > 1 else {}
+
 
 # Diffusers-formatted component safetensors bytes in MiniMaxAI/MiniMax-H3-Image:
 # text_encoder (66,714,912,872) + transformer_diffusers (66,289,430,576) + vae_diffusers (2,336,973,400).
@@ -78,6 +126,7 @@ class MiniMaxH3ImageParameters(RecipeParameters):
         help="maximum verbatim prompt tokens encoded by Qwen3-VL layer 50",
         status_label=lambda v: f"max text tokens {v}",
     )
+    denoise: DenoiseBatchParameters = DenoiseBatchParameters()
     # Fixed by the distilled 6-head PDD checkpoint; kept read-only in the manifest.
     steps: int = param(
         FIXED_PDD_STEPS,
@@ -95,6 +144,11 @@ class MiniMaxH3ImageParameters(RecipeParameters):
         dict_key="prompt_encoder",
         scope=ParameterScope.COMBINE,
     )
+
+    def capacity_relief_options(self, attempt, context: ParameterContext) -> list[str]:
+        return super().capacity_relief_options(
+            lambda p: attempt(p) if p.max_concurrency >= self.denoise.max_denoise_batch else None, context
+        )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -163,6 +217,7 @@ RECIPE = Recipe(
         prefill_chunk=DEFAULT_MAX_TEXT_TOKENS,
     ),
     ranks=MappingProxyType(
+        {1: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30)} |
         {
             2: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30),
             4: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30),

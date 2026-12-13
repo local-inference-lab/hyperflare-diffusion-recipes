@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,10 +19,11 @@ from ignition.preparation.rebuild_manifest import WeightDeclaration, declare_wei
 import torch
 import torch.nn as nn
 
+from hyperflare_diffusion_recipes.components import preparation
+from hyperflare_diffusion_recipes.components.mxfp8 import MXFP8Linear
 from hyperflare_diffusion_recipes.components.preparation import (
     DiffusionResolutionSpec,
     prepare_diffusion_frontend_and_assets,
-    prepare_diffusion_model,
     resolution_specs_from_canvas,
 )
 from hyperflare_diffusion_recipes.recipes.minimax_h3_image.model import (
@@ -30,6 +32,7 @@ from hyperflare_diffusion_recipes.recipes.minimax_h3_image.model import (
     MiniMaxH3ImageTextEncoder,
 )
 from hyperflare_diffusion_recipes.recipes.minimax_h3_image.recipe import (
+    DENOISE_BATCH_CAPACITIES,
     FIXED_PDD_STEPS,
     RECIPE,
     TEXT_ENCODER_LAYER,
@@ -47,8 +50,39 @@ class PreparationConfig(BasePreparationConfig):
     text_encoder_layer: int = TEXT_ENCODER_LAYER
 
     def __post_init__(self) -> None:
-        if not isinstance(self.parameters, MiniMaxH3ImageParameters):
+        from ignition.parameters import ParameterContext
+
+        if isinstance(self.parameters, MiniMaxH3ImageParameters):
+            placements = getattr(self, "placements", (self.device,))
+            self.parameters.denoise.validate(ParameterContext(root=self.parameters, world_size=len(placements)))
+        else:
             raise TypeError("MiniMax-H3-Image PreparationConfig requires MiniMaxH3ImageParameters")
+
+
+def _batched_projection_plans(transformer, resolutions, text_tokens, max_batch):
+    """Enumerate flattened GEMM rows for text, packed tokens and per-image modulation."""
+    batches = tuple(b for b in DENOISE_BATCH_CAPACITIES if 1 < b <= max_batch)
+    text_rows = tuple(b * text_tokens for b in batches)
+    packed_rows = sorted({b * (text_tokens + spec.patch_tokens) for b in batches for spec in resolutions})
+    for module, counts in ((transformer.token_refiner, text_rows), (transformer.transformer_blocks, packed_rows)):
+        for name, layer in module.named_modules():
+            if isinstance(layer, MXFP8Linear):
+                yield layer, batches if name.endswith("adaln_proj.linear") else counts
+
+
+@torch.no_grad()
+def _warm_batched_projections(transformer, resolutions, text_tokens, max_batch):
+    """Size packed projection scratch before any graph retains the workspace address."""
+    plans = tuple(_batched_projection_plans(transformer, resolutions, text_tokens, max_batch))
+    if not plans:
+        return
+    device = plans[0][0].workspace_pool.device
+    elements = max(max(counts) * layer.in_features for layer, counts in plans)
+    with torch.cuda.device(device):
+        example = torch.zeros(elements, dtype=torch.bfloat16, device=device)
+        for layer, counts in plans:
+            for rows in counts:
+                layer(example[:rows * layer.in_features].view(rows, layer.in_features))
 
 
 def declare_minimax_h3_image_weights(
@@ -103,6 +137,7 @@ def prepare_from_modules(
 ) -> PreparedModel:
     """Capture MiniMax-H3-Image CUDA graphs from already-loaded Diffusers/Transformers modules."""
     params = config.parameters
+    max_batch = params.denoise.max_denoise_batch
     patch_size = tuple(transformer.config.patch_size)
     spatial_compression = int(vae.spatial_compression_ratio)
     patch_stride = spatial_compression * patch_size[2]
@@ -129,6 +164,10 @@ def prepare_from_modules(
             spatial_compression_ratio=spatial_compression,
         )
 
+    prepare_diffusion_model = preparation.prepare_diffusion_model
+    if max_batch > 1:
+        _warm_batched_projections(transformer, resolutions, max_text_tokens, max_batch)
+
     def build_decoder(spec: DiffusionResolutionSpec) -> MiniMaxH3ImageDecoder:
         return MiniMaxH3ImageDecoder(
             vae,
@@ -140,6 +179,7 @@ def prepare_from_modules(
     frontend, assets = prepare_diffusion_frontend_and_assets(
         tokenizer_dir, prompt_encoder=params.prompt_encoder
     )
+    prepare_diffusion_model = functools.partial(prepare_diffusion_model, max_denoise_batch=max_batch)
 
     return prepare_diffusion_model(
         model_id=model_id,
