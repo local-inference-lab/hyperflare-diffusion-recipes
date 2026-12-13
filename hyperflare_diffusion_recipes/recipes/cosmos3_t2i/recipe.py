@@ -9,7 +9,7 @@ memory planning run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
@@ -18,6 +18,7 @@ from ignition.parameters import ParameterContext, ParameterScope, RecipeParamete
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
+    DENOISE_BATCH_CAPACITIES,
     PROMPT_ENCODER_JINJA,
     STATE_ROW_ALIGNMENT,
     DiffusionResolutionsParameters,
@@ -118,6 +119,18 @@ class Cosmos3T2IParameters(RecipeParameters):
         dict_key="diffusion_steps",
         scope=ParameterScope.COMBINE,
     )
+    max_denoise_batch: int = param(
+        1,
+        flag="--max-denoise-batch",
+        group="diffusion options",
+        value_type=int,
+        choices=DENOISE_BATCH_CAPACITIES,
+        multiple_of=1,
+        max_attr="max_concurrency",
+        scope=ParameterScope.COMBINE,
+        help="largest denoise batch to capture, up to --max-concurrency (default: 1); encode and decode stay single-image",
+        status_label=lambda v: f"max denoise batch {v}" if v > 1 else None,
+    )
     max_text_tokens: int = param(
         DEFAULT_MAX_TEXT_TOKENS,
         flag="--max-text-tokens",
@@ -157,6 +170,8 @@ class Cosmos3T2IParameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.max_denoise_batch > 1 and context.world_size not in (None, 1):
+            raise UsageError("--max-denoise-batch above 1 requires single-GPU preparation")
         if self.steps != FIXED_DISTILLED_STEPS:
             raise UsageError(
                 f"cosmos3-super-t2i-4step uses a fixed {FIXED_DISTILLED_STEPS}-step distilled schedule, got {self.steps}"
@@ -173,6 +188,29 @@ class Cosmos3T2IParameters(RecipeParameters):
             raise UsageError(
                 f"cosmos3-super-t2i-4step prefill_chunk must be a positive multiple of {PAGE_TOKENS}, got {self.prefill_chunk}"
             )
+
+    @property
+    def denoise_batches(self) -> tuple[int, ...]:
+        return tuple(b for b in DENOISE_BATCH_CAPACITIES if b <= self.max_denoise_batch)
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        costs = super().adjust_rank_costs(costs, context)
+        if self.max_denoise_batch == 1:
+            return costs
+        # Serialized captures share peak workspace. Text pages and image slots remain per request.
+        return replace(costs, graph_bytes=costs.graph_bytes * self.max_denoise_batch)
+
+    def manifest_parameters(self, context: ParameterContext):
+        entries = super().manifest_parameters(context)
+        if self.max_denoise_batch == 1:
+            return [entry for entry in entries if entry[0] != "max_denoise_batch"]
+        return entries
+
+    def to_dict(self, context: ParameterContext | None = None):
+        values = super().to_dict(context)
+        if self.max_denoise_batch == 1:
+            values.pop("max_denoise_batch")
+        return values
 
 
 def prepare(

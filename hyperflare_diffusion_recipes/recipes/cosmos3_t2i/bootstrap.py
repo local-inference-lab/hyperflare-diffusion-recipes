@@ -32,6 +32,7 @@ from ignition.components.capacity import batch_capacities, prefill_capacities, r
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
+from ignition.parameters import ParameterContext
 from ignition.preparation import contract as contract_lib
 from ignition.preparation import runtime_core_pb2 as pb
 from ignition.preparation.bootstrap import BasePreparationConfig
@@ -73,7 +74,9 @@ from hyperflare_diffusion_recipes.components.philox import PhiloxGaussianNoise
 from hyperflare_diffusion_recipes.components.preparation import (
     STATUS_FINISHED,
     STATUS_RUNNING,
+    DiffusionExecutionBuffers,
     DiffusionResolutionSpec,
+    _DenoiseGraphForward,
     register_module_numeric_buffers,
     register_numeric_buffers,
     resolution_specs_from_canvas,
@@ -604,6 +607,27 @@ class _OmniDiffusionBuffers:
     def slots(self) -> int:
         return int(self.completion_records.shape[1])
 
+    def denoise_view(self) -> DiffusionExecutionBuffers:
+        """Bind the shared denoise forward to the image pool, not the text continuation rows."""
+        return DiffusionExecutionBuffers(
+            frame_index=self.frame_index,
+            submission_sequence=self.submission_sequence,
+            completion_records=self.completion_records,
+            request_state_rows=self.diffusion_state_rows,
+            row_slot_ids=self.row_slot_ids,
+            row_generations=self.row_generations,
+            live_rows=self.live_rows,
+            sampling_seed=self.diffusion_sampling_seed,
+            image_width=self.image_width,
+            image_height=self.image_height,
+            diffusion_step_count=self.diffusion_step_count,
+            diffusion_step_index=self.diffusion_step_index,
+            token_ids=self.diffusion_token_ids,
+            query_lengths=self.diffusion_query_lengths,
+            arena=self.arena,
+            rgb_outputs=self.rgb_outputs,
+        )
+
     def as_diffusion_buffer_dict(self) -> dict[str, torch.Tensor]:
         result: dict[str, torch.Tensor] = {
             "diffusion_state_pool": self.arena.backing,
@@ -718,6 +742,19 @@ class _OmniDiffusionEncodeForward(nn.Module):
         )
 
 
+class _DenoiseFromTokenIds(nn.Module):
+    """Rebuild KV from already spliced IDs for all submitted rows in one encoder call."""
+
+    def __init__(self, encoder: Cosmos3TextPrefixEncoder, denoiser: Cosmos3DistilledDenoiser) -> None:
+        super().__init__()
+        self.encoder = encoder
+        self.denoiser = denoiser
+
+    def forward(self, latents, token_ids, step_index, *, text_length, **kwargs):
+        prefix = self.encoder(token_ids, text_length=text_length)
+        return self.denoiser(latents, prefix, step_index, text_length=text_length, **kwargs)
+
+
 class _OmniDiffusionDenoiseForward(nn.Module):
     """CUDA-graph-capturable `DIFFUSION_DENOISE` callable over `diffusion_state_pool`."""
 
@@ -744,6 +781,30 @@ class _OmniDiffusionDenoiseForward(nn.Module):
             "slot_indices", torch.arange(buffers.slots, dtype=torch.int64, device=device), persistent=False
         )
 
+    def graphs(self, params: Cosmos3T2IParameters):
+        """Keep the single-image capture and share its weights across wider variants."""
+        if params.max_denoise_batch > 1:
+            buffers = self.diff_buffers.denoise_view()
+            prompt = buffers.arena.layout.region("prompt_embeds")
+            encoder = getattr(self, "prefix_encoder", None)
+            denoiser = self.denoiser if encoder is None else _DenoiseFromTokenIds(encoder, self.denoiser)
+
+        for batch in params.denoise_batches:
+            forward = self if batch == 1 else _DenoiseGraphForward(
+                denoiser,
+                buffers,
+                batch_capacity=batch,
+                patch_tokens=self.patch_tokens,
+                patch_dim=self.patch_dim,
+                prompt_dtype=prompt.dtype,
+            )
+            yield f"denoise_b{batch}_p{self.patch_tokens}", forward, GraphSignature(
+                kind="diffusion_denoise",
+                batch_capacity=batch,
+                token_capacity=self.patch_tokens,
+                inputs=_OMNI_DIFFUSION_DENOISE_INPUTS,
+            )
+
     def forward(self) -> None:
         device = self.diff_buffers.frame_index.device
         state_rows, safe_state_rows, active_i32 = _resolve_active_diffusion_rows(
@@ -757,7 +818,8 @@ class _OmniDiffusionDenoiseForward(nn.Module):
         self.diff_buffers.arena.gather_region("text_length", safe_state_rows, text_length)
         self.diff_buffers.arena.gather_region("latents", safe_state_rows, stored_latents)
 
-        step_index = self.diff_buffers.diffusion_step_index[:1]
+        active = active_i32.bool()
+        step_index = torch.where(active, self.diff_buffers.diffusion_step_index[:1], 0)
         seed = self.diff_buffers.diffusion_sampling_seed[:1]
         initial_noise = self.noise(seed)
         current_latents = torch.where((step_index == 0).view(1, 1, 1), initial_noise, stored_latents)
@@ -781,7 +843,7 @@ class _OmniDiffusionDenoiseForward(nn.Module):
             completion_records=self.diff_buffers.completion_records,
             frame_index=self.diff_buffers.frame_index,
             submission_sequence=self.diff_buffers.submission_sequence,
-            row_slot_ids=self.diff_buffers.row_slot_ids,
+            row_slot_ids=torch.where(active, self.diff_buffers.row_slot_ids[:1], -1),
             row_generations=self.diff_buffers.row_generations,
             live_rows=self.diff_buffers.live_rows,
             consumed_tokens=progress_steps,
@@ -918,6 +980,7 @@ def _cosmos3_omni_identity(
     model_id: str,
     cfg: Any,
     quantization: str,
+    max_denoise_batch: int = 1,
     resolutions: Sequence[DiffusionResolutionSpec],
     context: int,
     prefill_chunk: int,
@@ -933,6 +996,7 @@ def _cosmos3_omni_identity(
             "head_dim": int(cfg.head_dim),
             "vocab_size": int(cfg.vocab_size),
             "quantization": quantization,
+            **({"max_denoise_batch": max_denoise_batch} if max_denoise_batch > 1 else {}),
             "resolutions": [[r.width, r.height, r.patch_tokens] for r in resolutions],
             "steps": FIXED_DISTILLED_STEPS,
             "context": int(context),
@@ -978,6 +1042,9 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, Cosmos3T2IParameters):
             raise TypeError("Cosmos3-Super-Text2Image-4Step PreparationConfig requires Cosmos3T2IParameters")
+        self.parameters.validate_fields(
+            ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=self.parameters)
+        )
         if type(self.context) is not int or self.context < PAGE_TOKENS or self.context % PAGE_TOKENS != 0:
             raise ValueError(f"Cosmos3 context must be a positive multiple of {PAGE_TOKENS}, got {self.context}")
         if self.prefill_chunk_size < PAGE_TOKENS or self.prefill_chunk_size % PAGE_TOKENS != 0:
@@ -988,6 +1055,18 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError(
                 f"Cosmos3 prefill_chunk_size ({self.prefill_chunk_size}) cannot exceed context ({self.context})"
             )
+
+
+def _max_gemm_tokens(config: PreparationConfig, max_patch_tokens: int) -> int:
+    """Bound flattened projection rows for text and the widest image or prefix batch."""
+    params = config.parameters
+    prefix_batch = params.max_denoise_batch if getattr(params, "diffusion_prefix", "cached") == "recompute" else 1
+    return max(
+        config.prefill_chunk_size,
+        request_capacity(config.max_active),
+        prefix_batch * params.max_text_tokens,
+        params.max_denoise_batch * max_patch_tokens,
+    )
 
 
 @torch.no_grad()
@@ -1036,7 +1115,7 @@ def prepare_from_modules(
     slots = request_capacity(config.max_active)
     blocks = config.context // PAGE_TOKENS
     max_patch_tokens = max(spec.patch_tokens for spec in resolutions)
-    max_gemm_tokens = max(max_text_tokens, config.prefill_chunk_size, slots, max_patch_tokens)
+    max_gemm_tokens = _max_gemm_tokens(config, max_patch_tokens)
 
     if params.quantization == "mxfp8":
         if workspace_pool is None:
@@ -1154,6 +1233,7 @@ def prepare_from_modules(
         model_id=model_id,
         cfg=cfg,
         quantization=params.quantization,
+        max_denoise_batch=params.max_denoise_batch,
         resolutions=resolutions,
         context=config.context,
         prefill_chunk=config.prefill_chunk_size,
@@ -1355,21 +1435,17 @@ def prepare_from_modules(
 
     denoise_graph_resolutions: dict[str, DiffusionResolutionSpec] = {}
     for patch_tokens, group in resolutions_by_patches.items():
-        name = f"denoise_b1_p{patch_tokens}"
-        denoise_graph_resolutions[name] = group[0]
-        forwards[name] = _OmniDiffusionDenoiseForward(
+        single = _OmniDiffusionDenoiseForward(
             denoise_modules[patch_tokens],
             diff_buffers,
             patch_tokens=patch_tokens,
             patch_dim=patch_dim,
             prompt_dtype=config.dtype,
         )
-        signatures[name] = GraphSignature(
-            kind="diffusion_denoise",
-            batch_capacity=1,
-            token_capacity=patch_tokens,
-            inputs=_OMNI_DIFFUSION_DENOISE_INPUTS,
-        )
+        for name, forward, signature in single.graphs(params):
+            denoise_graph_resolutions[name] = group[0]
+            forwards[name] = forward
+            signatures[name] = signature
 
     decode_graph_resolutions: dict[str, DiffusionResolutionSpec] = {}
     diffusion_outputs: dict[str, list[dict[str, Any]]] = {}
@@ -1448,15 +1524,17 @@ def prepare_from_modules(
             bucket = encode_graph_buckets.get(graph_name, resolved_diff_buckets[0])
             frame.fill_(0)
             sequence.fill_(1)
-            text_inputs.live_rows.fill_(1)
+            batch = signatures[graph_name].batch_capacity
+            text_inputs.live_rows.fill_(batch)
             text_inputs.row_slot_ids.fill_(-1)
-            text_inputs.row_slot_ids[0] = 0
             text_inputs.row_generations.fill_(0)
-            text_inputs.row_generations[0] = 1
             diff_buffers.diffusion_state_rows.fill_(0)
-            diff_buffers.diffusion_state_rows[0, 0] = 1
             diff_buffers.diffusion_sampling_seed.fill_(0)
-            diff_buffers.diffusion_sampling_seed[0] = 42
+            for row in range(batch):
+                text_inputs.row_slot_ids[row] = row
+                text_inputs.row_generations[row] = 1
+                diff_buffers.diffusion_state_rows[row, 0] = row + 1
+                diff_buffers.diffusion_sampling_seed[row] = 42 + row
             diff_buffers.image_width.fill_(res.width)
             diff_buffers.image_height.fill_(res.height)
             diff_buffers.diffusion_step_count.fill_(FIXED_DISTILLED_STEPS)
@@ -1639,6 +1717,9 @@ def prepare_from_modules(
         steps=FIXED_DISTILLED_STEPS,
     )
 
+    if params.max_denoise_batch > 1:
+        memory_report["denoise_batches"] = list(params.denoise_batches)
+
     zero_tensors: list[torch.Tensor] = [
         arena.tensor,
         diff_arena.backing,
@@ -1713,12 +1794,7 @@ def prepare(
     )
     patch_stride = vae_spatial_compression * int(transformer_cfg["latent_patch_size"])
     resolutions = resolution_specs_from_canvas(params.resolutions.parsed(), patch_stride=patch_stride)
-    max_tokens = max(
-        params.max_text_tokens,
-        config.prefill_chunk_size,
-        request_capacity(config.max_active),
-        max(spec.patch_tokens for spec in resolutions),
-    )
+    max_tokens = _max_gemm_tokens(config, max(spec.patch_tokens for spec in resolutions))
 
     workspace_pool: MXFP8WorkspacePool | None = None
     if params.quantization == "mxfp8":

@@ -752,13 +752,12 @@ class Cosmos3VelocityPredictor(nn.Module):
         w_coords = self.w_coords_table[0:1]
         if len(self.resolutions) == 1 or image_width is None or image_height is None:
             return h_coords, w_coords
-        w = image_width.to(device=self.resolution_widths.device, dtype=torch.int32).reshape(1)
-        h = image_height.to(device=self.resolution_heights.device, dtype=torch.int32).reshape(1)
+        # Equal patch counts can have different aspect ratios in the same submission.
+        w = image_width.to(self.resolution_widths).reshape(-1, 1)
+        h = image_height.to(self.resolution_heights).reshape(-1, 1)
         matches = (self.resolution_widths == w) & (self.resolution_heights == h)
-        for idx in range(1, len(self.resolutions)):
-            h_coords = torch.where(matches[idx], self.h_coords_table[idx : idx + 1], h_coords)
-            w_coords = torch.where(matches[idx], self.w_coords_table[idx : idx + 1], w_coords)
-        return h_coords, w_coords
+        indices = matches.to(torch.int32).argmax(dim=1)  # Padding selects the first canvas.
+        return self.h_coords_table.index_select(0, indices), self.w_coords_table.index_select(0, indices)
 
     def predict_velocity_for_timestep(
         self,
