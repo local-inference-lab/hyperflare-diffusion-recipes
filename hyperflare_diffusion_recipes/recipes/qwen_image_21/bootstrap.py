@@ -174,6 +174,7 @@ def prepare_from_modules(
         served_model_name=served_model_name,
         input_vocabulary=input_vocabulary,
         max_active=config.max_active,
+        max_denoise_batch=params.max_denoise_batch,
         max_text_tokens=max_text_tokens,
         text_embed_dim=text_embed_dim,
         patch_dim=patch_dim,

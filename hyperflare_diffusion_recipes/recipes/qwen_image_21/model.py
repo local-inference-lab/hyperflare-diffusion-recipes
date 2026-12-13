@@ -575,6 +575,12 @@ class QwenImage21Denoiser(nn.Module):
     ) -> torch.Tensor:
         if len(self.resolutions) == 1 or image_width is None or image_height is None:
             return self.spatial_freqs
+        if image_width.numel() > 1:
+            # Equal patch counts can have different aspect ratios. Padded lanes select table zero.
+            widths = image_width.to(self.resolution_widths).reshape(-1, 1)
+            heights = image_height.to(self.resolution_heights).reshape(-1, 1)
+            matches = (widths == self.resolution_widths) & (heights == self.resolution_heights)
+            return self.spatial_freqs_table.index_select(0, matches.to(torch.int32).argmax(dim=1))
         w = image_width.to(device=self.resolution_widths.device, dtype=torch.int32).reshape(1)
         h = image_height.to(device=self.resolution_heights.device, dtype=torch.int32).reshape(1)
         matches = (self.resolution_widths == w) & (self.resolution_heights == h)
@@ -655,7 +661,7 @@ class QwenImage21Denoiser(nn.Module):
                     .expand(batch_size, self.num_image_tokens, -1)
                 )
                 target_rotary = torch.cat(
-                    (frame_freq, spatial_freq.unsqueeze(0).expand(batch_size, -1, -1)),
+                    (frame_freq, spatial_freq.expand(batch_size, -1, -1)),
                     dim=-1,
                 )
             prefix_valid = self.prefix_indices.unsqueeze(0) < effective_len.unsqueeze(1)
@@ -665,6 +671,8 @@ class QwenImage21Denoiser(nn.Module):
             frame_freq = self.frame_freqs.index_select(0, self.full_prefix_len).expand(
                 self.num_image_tokens, -1
             )
+            if spatial_freq.ndim == 3:
+                frame_freq = frame_freq.expand(batch_size, -1, -1)
             target_rotary = torch.cat((frame_freq, spatial_freq), dim=-1)
             if self.drop_idx > 0:
                 prefix_valid = (

@@ -739,7 +739,8 @@ def test_stages_match_upstream_qwen_image_21_pipeline_with_kv_cache(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
-def test_qwen_image_21_graph_capture_and_multi_slot_replay(tmp_path: Path):
+@pytest.mark.parametrize("batch", [1, 2, 4])
+def test_qwen_image_21_graph_capture_and_multi_slot_replay(tmp_path: Path, batch: int):
     torch.manual_seed(19)
     tok_dir = tmp_path / "processor"
     tok, _ = _build_synthetic_tokenizer(tok_dir)
@@ -747,7 +748,8 @@ def test_qwen_image_21_graph_capture_and_multi_slot_replay(tmp_path: Path):
 
     # Spatial compression 4, patch_size 1 -> 32x16 and 16x32 share 32 tokens; 16x16 has 16 tokens.
     params = QwenImage21Parameters(
-        max_concurrency=2,
+        max_concurrency=max(2, batch),
+        max_denoise_batch=batch,
         max_concurrency_limit=4,
         prefill_chunk=64,
         resolutions=DiffusionResolutionsParameters(
@@ -774,8 +776,7 @@ def test_qwen_image_21_graph_capture_and_multi_slot_replay(tmp_path: Path):
         assert set(prepared.signatures) == {
             "encode_b1_t32",
             "encode_b1_t64",
-            "denoise_b1_p32",
-            "denoise_b1_p16",
+            *(f"denoise_b{b}_p{p}" for b in (1, 2, 4) if b <= batch for p in (16, 32)),
             "decode_b1_32x16",
             "decode_b1_16x32",
             "decode_b1_16x16",
@@ -848,7 +849,7 @@ def test_qwen_image_21_graph_capture_and_multi_slot_replay(tmp_path: Path):
         rgb_slot1_port = _run_captured_request(
             prepared,
             encode_graph="encode_b1_t64",
-            denoise_graph="denoise_b1_p32",
+            denoise_graph=f"denoise_b{batch}_p32",
             decode_graph="decode_b1_16x32",
             slot=1,
             state_row=2,

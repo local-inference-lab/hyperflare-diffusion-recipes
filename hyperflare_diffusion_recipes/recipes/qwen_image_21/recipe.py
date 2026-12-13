@@ -18,6 +18,7 @@ from ignition.parameters import ParameterContext, ParameterScope, RecipeParamete
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
+    DENOISE_BATCH_CAPACITIES,
     PROMPT_ENCODER_JINJA,
     DiffusionResolutionsParameters,
     estimate_diffusion_state_row_bytes,
@@ -100,6 +101,18 @@ class QwenImage21Parameters(RecipeParameters):
         min_side=256,
         max_side=2048,
     )
+    max_denoise_batch: int = param(
+        1,
+        flag="--max-denoise-batch",
+        group="diffusion options",
+        value_type=int,
+        choices=DENOISE_BATCH_CAPACITIES,
+        multiple_of=1,
+        max_attr="max_concurrency",
+        scope=ParameterScope.COMBINE,
+        help="largest denoise batch to capture, up to --max-concurrency (default: 1)",
+        status_label=lambda v: f"max denoise batch {v}" if v > 1 else None,
+    )
     steps: int = param(
         DEFAULT_STEPS,
         flag="--steps",
@@ -140,7 +153,38 @@ class QwenImage21Parameters(RecipeParameters):
         scope=ParameterScope.COMBINE,
     )
 
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        from dataclasses import replace
+
+        costs = super().adjust_rank_costs(costs, context)
+        if self.max_denoise_batch == 1:
+            return costs
+        # Serialized captures share the peak workspace. Prefix KV and latents remain per request.
+        patches = max(r.area for r in self.resolutions.parsed()) // VAE_SPATIAL_COMPRESSION**2
+        row_bytes = estimate_diffusion_state_row_bytes(
+            prompt_shape=(self.max_text_tokens, NUM_TRANSFORMER_LAYERS, 2, NUM_ATTENTION_HEADS, ATTENTION_HEAD_DIM),
+            latent_shape=(patches, LATENT_CHANNELS),
+        )
+        return replace(costs, state_row_bytes=row_bytes, graph_bytes=costs.graph_bytes * self.max_denoise_batch)
+
+    def manifest_parameters(self, context: ParameterContext):
+        entries = super().manifest_parameters(context)
+        # Preserve the single-image preparation manifest for existing cores.
+        if self.max_denoise_batch == 1:
+            return [entry for entry in entries if entry[0] != "max_denoise_batch"]
+        return entries
+
+    def to_dict(self, context: ParameterContext | None = None):
+        values = super().to_dict(context)
+        if self.max_denoise_batch == 1:
+            values.pop("max_denoise_batch")
+        return values
+
     def validate(self, context: ParameterContext) -> None:
+        if self.max_denoise_batch != 1 and (
+            context.world_size not in (None, 1) or not self.filter_world_sizes((1,), context)
+        ):
+            raise UsageError("--max-denoise-batch above 1 requires single-GPU preparation")
         super().validate(context)
         if self.prompt_encoder != PROMPT_ENCODER_JINJA:
             raise UsageError(

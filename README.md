@@ -30,6 +30,16 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
   state-row helpers and the `ignition-diffusion` CLI entrypoint.
 - `tests/` — CPU contract/unit tests and CUDA/serving integration tests.
 
+## Qwen-Image-2.1 denoising batches
+
+Single-GPU exports of `qwen-image-2.1` and `qwen-image-2.1-turbo` capture
+one image per denoising step by default. Use `--max-denoise-batch 2` to
+capture batches of 1 and 2 images per patch count, or `--max-denoise-batch 4`
+to include batches of 4. The maximum cannot exceed `--max-concurrency`.
+Images can have different aspect ratios, prompt lengths and step indices.
+Encoding and decoding stay single-image. Wider batches require more capture
+memory. CUDA replay and native batched serving require hardware qualification.
+
 ## Usage
 
 Install dependencies (resolving `ignition[prepare]` from
