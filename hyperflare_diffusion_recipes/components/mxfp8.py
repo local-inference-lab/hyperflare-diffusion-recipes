@@ -251,8 +251,7 @@ class MXFP8Linear(nn.Module):
         x_2d = x.reshape(rows, self.in_features)
         if x_2d.dtype != torch.bfloat16:
             x_2d = x_2d.to(torch.bfloat16)
-        if self.padded_in_features != self.in_features:
-            x_2d = F.pad(x_2d, (0, self.padded_in_features - self.in_features))
+        # b12x takes logical input rows and pads them during activation packing.
         x_2d = x_2d.contiguous()
 
         out_2d = torch.empty((rows, self.out_features), dtype=torch.bfloat16, device=x_2d.device)
