@@ -13,6 +13,10 @@ from hyperflare_diffusion_recipes.components.philox import (
     philox4x32_10_uint32,
     philox_normal,
 )
+from hyperflare_diffusion_recipes.components.state_layout import (
+    DiffusionStateArena,
+    DiffusionStateLayout,
+)
 
 
 @pytest.mark.parametrize(
@@ -72,6 +76,18 @@ def test_philox_normal_determinism_and_high_bit_uint64_seed():
     assert not torch.equal(a, different_seed)
     assert not torch.equal(a, different_sub)
     assert not torch.equal(a, different_off)
+
+
+def test_philox_single_seed_from_strided_state_rows():
+    layout = DiffusionStateLayout.from_diffusion_specs(prompt_shape=(4, 8), latent_shape=(2, 4, 4))
+    arena = DiffusionStateArena.allocate(layout, slots=2, device="cpu")
+    seed = 0x123456789ABCDEF
+    arena.pack_slot(1, {"seed": seed})
+    live_seeds = arena.region("seed")[1:, 0]
+
+    shape = (1, 2, 4, 4)
+    noise = PhiloxGaussianNoise(shape, batched_seed=True)
+    assert torch.equal(noise(live_seeds), philox_normal(shape, seed))
 
 
 def test_philox_normal_batched_seed_matches_independent_rows():

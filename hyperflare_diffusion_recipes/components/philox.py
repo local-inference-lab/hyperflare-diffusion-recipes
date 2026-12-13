@@ -84,8 +84,8 @@ def philox4x32_10_uint32(
 def unpack_uint64_words(value: int | torch.Tensor, *, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     """Split a 64-bit integer or `int64`/`uint64` tensor into `(lo32, hi32)` `int64` words.
 
-    Viewing the contiguous 64-bit storage as two little-endian `int32` words avoids
-    host synchronization and handles unsigned 64-bit patterns with bit 63 set.
+    Viewing each value as two little-endian `int32` words avoids host
+    synchronization and handles unsigned 64-bit patterns with bit 63 set.
     """
     if isinstance(value, int):
         if not 0 <= value < (1 << 64):
@@ -100,7 +100,8 @@ def unpack_uint64_words(value: int | torch.Tensor, *, device: torch.device) -> t
         return flat & _MASK32, torch.zeros_like(flat)
     if value.dtype not in (torch.int64, torch.uint64):
         raise TypeError(f"expected int32, int64, or uint64 tensor, got {value.dtype}")
-    words = value.to(device=device).reshape(-1, 1).contiguous().view(torch.int32)
+    # The dtype view needs a unit final stride even for a single strided seed.
+    words = value.to(device=device).reshape(-1).unsqueeze(-1).view(torch.int32)
     lo = words[:, 0].to(torch.int64) & _MASK32
     hi = words[:, 1].to(torch.int64) & _MASK32
     return lo, hi
