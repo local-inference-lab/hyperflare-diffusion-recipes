@@ -47,8 +47,8 @@ def test_minimax_h3_sigmas_and_euler_step_match_diffusers():
         assert torch.equal(latents_ours, latents_ref)
 
 
-def test_z_image_turbo_sigmas_and_euler_step_match_diffusers():
-    num_steps = 8
+@pytest.mark.parametrize("num_steps", [8, 9])
+def test_z_image_turbo_sigmas_and_euler_step_match_diffusers(num_steps):
     sigmas, timesteps = flow_match_shifted_sigmas(num_steps, shift=3.0, use_dynamic_shifting=False)
     schedule = FixedSigmaSchedule(sigmas, timesteps, data_ward=True)
 

@@ -61,10 +61,11 @@ def flow_match_shifted_sigmas(
     """
     if type(num_inference_steps) is not int or num_inference_steps < 1:
         raise ValueError(f"num_inference_steps must be a positive integer, got {num_inference_steps}")
+    # Diffusers rounds the input grid to float32 before applying the shift.
     if base_sigmas is None:
-        raw = torch.linspace(1.0, 1.0 / num_inference_steps, num_inference_steps, dtype=torch.float64)
+        raw = torch.linspace(1.0, 1.0 / num_inference_steps, num_inference_steps, dtype=torch.float32)
     else:
-        raw = torch.tensor(list(base_sigmas), dtype=torch.float64)
+        raw = torch.tensor(list(base_sigmas), dtype=torch.float32)
         if raw.ndim != 1 or raw.numel() != num_inference_steps:
             raise ValueError(f"base_sigmas must have length {num_inference_steps}")
 
@@ -79,11 +80,8 @@ def flow_match_shifted_sigmas(
         s = float(shift)
         shifted = s * raw / (1.0 + (s - 1.0) * raw)
 
-    # Match FlowMatchEulerDiscreteScheduler: cast sigmas to float32 first, then
-    # compute timesteps = sigmas * 1000 in float32, followed by Z-Image's `(1000 - t) / 1000`.
-    sigmas_active = shifted.to(torch.float32)
-    sigmas = torch.cat((sigmas_active, torch.zeros(1, dtype=torch.float32)))
-    scheduler_timesteps = sigmas_active * 1000.0
+    sigmas = torch.cat((shifted, torch.zeros(1, dtype=torch.float32)))
+    scheduler_timesteps = shifted * 1000.0
     model_timesteps = (1000.0 - scheduler_timesteps) / 1000.0
     return sigmas, model_timesteps
 
