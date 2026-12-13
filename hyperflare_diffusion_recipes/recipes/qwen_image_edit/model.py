@@ -1325,9 +1325,45 @@ class QwenEditDenoiser(nn.Module):
         """Run 60-layer `QwenImageTransformer2DModel` (`B=1`) using compact FlashAttention."""
         dit = self.transformer
         hidden_states = dit.img_in(latent_input)
-        encoder_hidden_states = dit.txt_in(dit.txt_norm(prompt_embeds))
         temb = dit.time_text_embed(timestep.to(hidden_states.dtype), hidden_states)
+        return self._run_blocks(
+            hidden_states, prompt_embeds, temb, img_freqs, txt_freqs,
+            self._build_varlen_permutation(n_ref_act, txt_len),
+        )
 
+    def _batch_permutation(
+        self, ref_lengths: torch.Tensor, text_lengths: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pack each lane's live sequence back-to-back, then all padding outside FlashAttention."""
+        batch = text_lengths.shape[0]
+        live = torch.cat((
+            torch.ones((batch, self.out_tokens), dtype=torch.bool, device=text_lengths.device),
+            (self.ref_arange < ref_lengths[..., None]).flatten(1),
+            self.txt_arange < text_lengths[:, None],
+        ), dim=1)
+        # A single scan in [output, references, text] order gives both the FlashAttention
+        # boundaries and unique destinations for live tokens and the trailing padding.
+        counts = live.flatten().cumsum(0, dtype=torch.int32)
+        cu = torch.cat((self.zero_cu, counts.view_as(live)[:, -1]))
+        positions = torch.arange(counts.numel(), device=live.device)
+        packed = torch.where(live.flatten(), counts - 1, counts[-1] + positions - counts)
+        # The transformer concatenates text first, unlike the compact attention stream.
+        scatter = packed.view_as(live).roll(self.max_prompt_tokens, dims=1).flatten()
+        gather = torch.empty_like(scatter).scatter_(0, scatter, positions)
+        return gather, scatter, cu
+
+    def _run_blocks(
+        self,
+        hidden_states: torch.Tensor,
+        prompt_embeds: torch.Tensor,
+        temb: torch.Tensor,
+        img_freqs: torch.Tensor,
+        txt_freqs: torch.Tensor,
+        permutation: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        dit = self.transformer
+        batch = hidden_states.shape[0]
+        encoder_hidden_states = dit.txt_in(dit.txt_norm(prompt_embeds))
         use_cuda_varlen = hidden_states.is_cuda
         varlen_attn_out = None
         if use_cuda_varlen:
@@ -1335,17 +1371,18 @@ class QwenEditDenoiser(nn.Module):
 
             varlen_attn_out = _varlen_attn_out
 
-        gather_idx, scatter_idx, cu_seqlens = self._build_varlen_permutation(n_ref_act, txt_len)
+        gather_idx, scatter_idx, cu_seqlens = permutation
         seq_txt = self.max_prompt_tokens
         total_len = self.total_seq_len
         n_out = self.out_tokens
 
         cpu_mask: torch.Tensor | None = None
         if not use_cuda_varlen:
-            active_len = cu_seqlens[1].to(torch.int64)
-            valid = self.total_arange < active_len
-            eye = torch.eye(total_len, dtype=torch.bool, device=hidden_states.device)
-            cpu_mask = ((valid[:, None] & valid[None, :]) | eye).view(1, 1, total_len, total_len)
+            # Exercise the same packed order and sequence boundaries as CUDA.
+            positions = torch.arange(batch * total_len, device=hidden_states.device)
+            lane = torch.bucketize(positions, cu_seqlens[1:], right=True)
+            eye = torch.eye(batch * total_len, dtype=torch.bool, device=hidden_states.device)
+            cpu_mask = ((lane[:, None] == lane[None, :]) & (lane[:, None] < batch)) | eye
 
         for block in dit.transformer_blocks:
             img_mod1, img_mod2 = block.img_mod(temb).chunk(2, dim=-1)
@@ -1358,22 +1395,24 @@ class QwenEditDenoiser(nn.Module):
             txt_modulated = block.txt_norm1(encoder_hidden_states) * (1 + txt_scale1.unsqueeze(1)) + txt_shift1.unsqueeze(1)
 
             attn = block.attn
-            img_q = attn.norm_q(attn.to_q(img_modulated).view(1, self.total_img_tokens, self.num_heads, self.head_dim))
-            img_k = attn.norm_k(attn.to_k(img_modulated).view(1, self.total_img_tokens, self.num_heads, self.head_dim))
-            img_v = attn.to_v(img_modulated).view(1, self.total_img_tokens, self.num_heads, self.head_dim)
+            # Diffusers broadcasts complex frequencies over heads for a flat token axis.
+            heads = (1, -1, self.num_heads, self.head_dim)
+            img_q = attn.norm_q(attn.to_q(img_modulated).view(heads))
+            img_k = attn.norm_k(attn.to_k(img_modulated).view(heads))
+            img_v = attn.to_v(img_modulated).view(batch, self.total_img_tokens, self.num_heads, self.head_dim)
 
-            txt_q = attn.norm_added_q(attn.add_q_proj(txt_modulated).view(1, seq_txt, self.num_heads, self.head_dim))
-            txt_k = attn.norm_added_k(attn.add_k_proj(txt_modulated).view(1, seq_txt, self.num_heads, self.head_dim))
-            txt_v = attn.add_v_proj(txt_modulated).view(1, seq_txt, self.num_heads, self.head_dim)
+            txt_q = attn.norm_added_q(attn.add_q_proj(txt_modulated).view(heads))
+            txt_k = attn.norm_added_k(attn.add_k_proj(txt_modulated).view(heads))
+            txt_v = attn.add_v_proj(txt_modulated).view(batch, seq_txt, self.num_heads, self.head_dim)
 
-            img_q = apply_rotary_emb_qwen(img_q, img_freqs, use_real=False)
-            img_k = apply_rotary_emb_qwen(img_k, img_freqs, use_real=False)
-            txt_q = apply_rotary_emb_qwen(txt_q, txt_freqs, use_real=False)
-            txt_k = apply_rotary_emb_qwen(txt_k, txt_freqs, use_real=False)
+            img_q = apply_rotary_emb_qwen(img_q, img_freqs, use_real=False).view_as(img_v)
+            img_k = apply_rotary_emb_qwen(img_k, img_freqs, use_real=False).view_as(img_v)
+            txt_q = apply_rotary_emb_qwen(txt_q, txt_freqs, use_real=False).view_as(txt_v)
+            txt_k = apply_rotary_emb_qwen(txt_k, txt_freqs, use_real=False).view_as(txt_v)
 
-            joint_q = torch.cat((txt_q, img_q), dim=1).squeeze(0)  # [S, H, D]
-            joint_k = torch.cat((txt_k, img_k), dim=1).squeeze(0)
-            joint_v = torch.cat((txt_v, img_v), dim=1).squeeze(0)
+            joint_q = torch.cat((txt_q, img_q), dim=1).flatten(0, 1)
+            joint_k = torch.cat((txt_k, img_k), dim=1).flatten(0, 1)
+            joint_v = torch.cat((txt_v, img_v), dim=1).flatten(0, 1)
 
             packed_q = joint_q.index_select(0, gather_idx).contiguous()
             packed_k = joint_k.index_select(0, gather_idx).contiguous()
@@ -1405,7 +1444,7 @@ class QwenEditDenoiser(nn.Module):
                     .transpose(0, 1)
                 )
 
-            joint_out = packed_out.index_select(0, scatter_idx).reshape(1, total_len, self.inner_dim)
+            joint_out = packed_out.index_select(0, scatter_idx).reshape(batch, total_len, self.inner_dim)
             txt_attn_out = attn.to_add_out(joint_out[:, :seq_txt, :].contiguous())
             img_attn_out = attn.to_out[0](joint_out[:, seq_txt:, :].contiguous())
 
@@ -1441,6 +1480,32 @@ class QwenEditDenoiser(nn.Module):
     ) -> torch.Tensor:
         """Run one True-CFG + norm-rescaled FlowMatch Euler denoising step in FP32."""
         sigma_curr, sigma_next = self._compute_sigmas(step_index, total_steps)
+        batch = latents.shape[0]
+        if batch > 1:
+            img_freqs, txt_freqs = torch.vmap(self._build_rope_freqs)(width, height, ref_grid, has_ref)
+            img_freqs = img_freqs.flatten(0, 1)
+            txt_freqs = txt_freqs.flatten(0, 1)
+            grids = ref_grid.reshape(batch, -1, 2)
+            ref_slots = torch.arange(grids.shape[1], device=grids.device)
+            ref_lengths = torch.where(
+                ref_slots < has_ref[:, None], grids.prod(-1).clamp(0, self.max_ref_tokens), 0
+            )
+            # Only the text stream and its active lengths differ at the two CFG inputs.
+            dtype = cond_prompt_embeds.dtype
+            latent_input = torch.cat((latents.to(dtype), ref_latents.flatten(1, -2).to(dtype)), dim=1)
+            hidden = self.transformer.img_in(latent_input)
+            temb = self.transformer.time_text_embed(sigma_curr.to(hidden.dtype), hidden)
+            cond = self._run_blocks(
+                hidden, cond_prompt_embeds, temb, img_freqs, txt_freqs,
+                self._batch_permutation(ref_lengths, cond_text_length),
+            )
+            uncond = self._run_blocks(
+                hidden, uncond_prompt_embeds, temb, img_freqs, txt_freqs,
+                self._batch_permutation(ref_lengths, uncond_text_length),
+            )
+            cfg = true_cfg_scale.to(torch.float32).reshape(batch, 1, 1)
+            return self._guided_step(latents, cond, uncond, cfg, sigma_curr, sigma_next)
+
         timestep = sigma_curr.reshape(1)  # QwenImageTransformer2DModel expects t = sigma (timetep/1000).
 
         img_freqs, txt_freqs = self._build_rope_freqs(width, height, ref_grid, has_ref)
@@ -1461,6 +1526,17 @@ class QwenEditDenoiser(nn.Module):
         )
 
         cfg = true_cfg_scale.to(torch.float32).reshape(1, 1, 1)
+        return self._guided_step(latents, cond_pred, uncond_pred, cfg, sigma_curr, sigma_next)
+
+    @staticmethod
+    def _guided_step(
+        latents: torch.Tensor,
+        cond_pred: torch.Tensor,
+        uncond_pred: torch.Tensor,
+        cfg: torch.Tensor,
+        sigma_curr: torch.Tensor,
+        sigma_next: torch.Tensor,
+    ) -> torch.Tensor:
         cond_f32 = cond_pred.to(torch.float32)
         uncond_f32 = uncond_pred.to(torch.float32)
         comb = uncond_f32 + cfg * (cond_f32 - uncond_f32)
@@ -1469,7 +1545,7 @@ class QwenEditDenoiser(nn.Module):
         guided = comb * (cond_norm / comb_norm)
         noise_pred = torch.where(cfg > 1.0, guided, cond_f32)
 
-        dt = (sigma_next - sigma_curr).reshape(1, 1, 1)
+        dt = (sigma_next - sigma_curr).reshape(-1, 1, 1)
         return (latents.to(torch.float32) + dt * noise_pred).contiguous()
 
 

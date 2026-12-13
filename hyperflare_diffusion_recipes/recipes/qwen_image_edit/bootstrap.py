@@ -13,7 +13,7 @@ Prepares one zero-KV pure-diffusion `PreparedModel` combining:
   CFG prompt on device without negative-prompt host inputs, running the 28-layer
   Qwen2.5-VL language backbone + final norm, dropping the 64-token system prefix, and
   copying reference VAE latents into `state_pool`.
-- Iterative denoising graphs (`denoise_b1_p*`) running 60-layer
+- Iterative denoising graphs (`denoise_b{B}_p{patches}`) running 60-layer
   `QwenImageTransformer2DModel` with compact `varlen_attn_out` FlashAttention, dynamic
   exponential-shift FlowMatch Euler sigmas (`1..=64` steps, default `28`), and 2-pass
   True CFG with norm rescaling (`true_cfg_scale` `CORE_PARAMETER`, default `4.0`, range
@@ -28,6 +28,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import gc
 import hashlib
+from itertools import product
 import json
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ from diffusers.models.autoencoders.autoencoder_kl_qwenimage import AutoencoderKL
 from diffusers.models.transformers.transformer_qwenimage import QwenImageTransformer2DModel
 from ignition.components.capacity import image_capacity, request_capacity
 from ignition.components.completion import COMPLETION_FRAMES
+from ignition.parameters import ParameterContext
 from ignition.preparation import contract as contract_lib
 from ignition.preparation import runtime_core_pb2 as pb
 from ignition.preparation.bootstrap import BasePreparationConfig
@@ -72,11 +74,13 @@ from hyperflare_diffusion_recipes.components.preparation import (
     STATUS_RUNNING,
     DiffusionResolutionSpec,
     DiffusionSession,
+    _resolve_active_state_rows,
     register_module_numeric_buffers,
     register_numeric_buffers,
     resolution_specs_from_canvas,
     write_diffusion_completion,
 )
+from hyperflare_diffusion_recipes.parameters import DENOISE_BATCH_CAPACITIES
 from hyperflare_diffusion_recipes.components.state_layout import (
     DiffusionStateArena,
     DiffusionStateLayout,
@@ -437,29 +441,6 @@ class _QwenEditExecutionBuffers:
         return storage_ranges(zero_tensors)
 
 
-def _resolve_active_rows(
-    buffers: _QwenEditExecutionBuffers,
-    *,
-    row_indices: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return `(state_rows, safe_state_rows, active_int32)` for batch_capacity=1 on device."""
-    slots = buffers.slots
-    slot_ids = buffers.row_slot_ids[:1].to(torch.long)
-    safe_slots = slot_ids.clamp(0, slots - 1)
-    state_rows = buffers.request_state_rows.index_select(0, safe_slots).squeeze(1).to(torch.long)
-    live = buffers.live_rows[0].to(torch.long)
-    limit = buffers.arena.memory_capacity[0].to(torch.long)
-    active = (
-        (row_indices < live)
-        & (slot_ids >= 0)
-        & (slot_ids < slots)
-        & (state_rows > 0)
-        & (state_rows < limit)
-    )
-    safe_state_rows = torch.where(active, state_rows, torch.zeros_like(state_rows))
-    return state_rows, safe_state_rows, active.to(torch.int32)
-
-
 class _QwenEditEncodeForward(nn.Module):
     """CUDA-graph-capturable `DIFFUSION_ENCODE` callable with on-device vision compaction & uncond."""
 
@@ -500,7 +481,7 @@ class _QwenEditEncodeForward(nn.Module):
     def forward(self) -> None:
         b = self.exec_buffers
         vs = b.vision_state
-        state_rows, _, active_i32 = _resolve_active_rows(b, row_indices=self.row_indices)
+        state_rows, _, active_i32 = _resolve_active_state_rows(b, batch_capacity=1, row_indices=self.row_indices)
 
         raw_len = b.query_lengths[:1].clamp(1, self.token_capacity).to(torch.int32)
         raw_ids = b.token_ids[: self.token_capacity].to(torch.long)
@@ -590,12 +571,14 @@ class _QwenEditDenoiseForward(nn.Module):
         denoiser: QwenEditDenoiser,
         buffers: _QwenEditExecutionBuffers,
         *,
+        batch_capacity: int = 1,
         patch_tokens: int,
         patch_dim: int,
         prompt_dtype: torch.dtype,
     ) -> None:
         super().__init__()
         self.denoiser = denoiser
+        self.batch_capacity = batch_capacity
         self.exec_buffers = buffers
         self.patch_tokens = int(patch_tokens)
         self.patch_dim = int(patch_dim)
@@ -604,18 +587,22 @@ class _QwenEditDenoiseForward(nn.Module):
         self.prompt_dtype = prompt_dtype
 
         device = buffers.frame_index.device
-        self.noise = PhiloxGaussianNoise((1, self.patch_tokens, self.patch_dim), dtype=torch.float32).to(device)
-        self.register_buffer("row_indices", torch.arange(1, dtype=torch.int64, device=device), persistent=False)
+        self.noise = PhiloxGaussianNoise(
+            (batch_capacity, self.patch_tokens, self.patch_dim), batched_seed=True, dtype=torch.float32
+        ).to(device)
+        self.register_buffer("row_indices", torch.arange(batch_capacity, dtype=torch.int64, device=device), persistent=False)
         self.register_buffer(
             "slot_indices", torch.arange(buffers.slots, dtype=torch.int64, device=device), persistent=False
         )
 
-    def forward(self) -> None:
-        b = self.exec_buffers
-        device = b.frame_index.device
-        state_rows, safe_state_rows, active_i32 = _resolve_active_rows(b, row_indices=self.row_indices)
+    def _gather_state(self, safe_state_rows: torch.Tensor) -> dict[str, torch.Tensor]:
+        arena = self.exec_buffers.arena
+        if self.batch_capacity > 1:
+            # Coalesce both prompts, reference data and the sample into one row gather.
+            # The typed views retain the maximum row stride even for smaller canvases.
+            return arena.unpack_row_bytes(arena.backing.index_select(0, safe_state_rows))
 
-        arena = b.arena
+        device = arena.backing.device
         cond_embeds = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
         uncond_embeds = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
         cond_len = torch.empty((1, 1), dtype=torch.int32, device=device)
@@ -634,47 +621,82 @@ class _QwenEditDenoiseForward(nn.Module):
         arena.gather_region("has_ref_image", safe_state_rows, has_ref)
         arena.gather_region("latents", safe_state_rows, stored_latents)
 
-        step_index = b.diffusion_step_index[:1]
-        total_steps = b.diffusion_step_count[:1]
-        seed = b.sampling_seed[:1]
-        initial_noise = self.noise(seed)
-        current_latents = torch.where((step_index == 0).view(1, 1, 1), initial_noise, stored_latents)
+        return {
+            "prompt_embeds": cond_embeds,
+            "text_length": cond_len,
+            "uncond_prompt_embeds": uncond_embeds,
+            "uncond_text_length": uncond_len,
+            "ref_latents": ref_latents,
+            "ref_grid": ref_grid,
+            "has_ref_image": has_ref,
+            "latents": stored_latents,
+        }
 
+    def forward(self) -> None:
+        b = self.exec_buffers
+        batch = self.batch_capacity
+        state_rows, safe_state_rows, active_i32 = _resolve_active_state_rows(
+            b, batch_capacity=batch, row_indices=self.row_indices
+        )
+        state = self._gather_state(safe_state_rows)
+        active = active_i32.bool()
+        step_index = torch.where(active, b.diffusion_step_index[:batch], 0)
+        initial_noise = self.noise(b.sampling_seed[:batch])
+        current_latents = torch.where(
+            (step_index == 0).view(batch, 1, 1), initial_noise, state["latents"][:, :self.patch_tokens]
+        )
         next_latents = self.denoiser(
             current_latents,
-            ref_latents,
-            ref_grid.squeeze(0),
-            has_ref.reshape(1),
-            cond_embeds,
-            cond_len.reshape(1),
-            uncond_embeds,
-            uncond_len.reshape(1),
+            state["ref_latents"],
+            state["ref_grid"].squeeze(0),
+            state["has_ref_image"].reshape(batch),
+            state["prompt_embeds"],
+            state["text_length"].reshape(batch),
+            state["uncond_prompt_embeds"],
+            state["uncond_text_length"].reshape(batch),
             step_index,
-            total_steps,
-            b.image_width[:1],
-            b.image_height[:1],
-            b.true_cfg_scale[:1],
+            b.diffusion_step_count[:batch],
+            b.image_width[:batch],
+            b.image_height[:batch],
+            b.true_cfg_scale[:batch],
         )
 
-        next_step = (step_index + 1).reshape(1, 1).to(torch.int32)
-        arena.scatter_region("latents", next_latents, state_rows, active_i32, allow_zero=False)
-        arena.scatter_region("step_index", next_step, state_rows, active_i32, allow_zero=False)
+        next_step = (step_index + 1).reshape(batch, 1).to(torch.int32)
+        b.arena.scatter_region("latents", next_latents, state_rows, active_i32, allow_zero=False)
+        b.arena.scatter_region("step_index", next_step, state_rows, active_i32, allow_zero=False)
 
-        progress_steps = next_step.reshape(1).to(torch.int64)
+        progress_steps = next_step.reshape(batch).to(torch.int64)
         write_diffusion_completion(
             completion_records=b.completion_records,
             frame_index=b.frame_index,
             submission_sequence=b.submission_sequence,
-            row_slot_ids=b.row_slot_ids,
+            row_slot_ids=torch.where(active, b.row_slot_ids[:batch], -1),
             row_generations=b.row_generations,
             live_rows=b.live_rows,
             consumed_tokens=progress_steps,
             generated_tokens=progress_steps,
             status_value=STATUS_RUNNING,
-            batch_capacity=1,
+            batch_capacity=batch,
             row_indices=self.row_indices,
             slot_indices=self.slot_indices,
         )
+
+
+def _denoise_graphs(
+    modules: Mapping[int, QwenEditDenoiser], buffers: _QwenEditExecutionBuffers, config: PreparationConfig,
+):
+    """Share one denoiser and its canvas tables across widths for each patch count."""
+    batches = (b for b in DENOISE_BATCH_CAPACITIES if b <= config.parameters.denoise.max_denoise_batch)
+    patch_dim = buffers.arena.layout.region("latents").shape[-1]
+    for patches, batch in product(modules, batches):
+        forward = _QwenEditDenoiseForward(
+            modules[patches], buffers, batch_capacity=batch, patch_tokens=patches,
+            patch_dim=patch_dim, prompt_dtype=config.dtype,
+        )
+        signature = GraphSignature(
+            kind="diffusion_denoise", batch_capacity=batch, token_capacity=patches, inputs=_DENOISE_INPUTS,
+        )
+        yield f"denoise_b{batch}_p{patches}", forward, signature
 
 
 class _QwenEditDecodeForward(nn.Module):
@@ -704,7 +726,7 @@ class _QwenEditDecodeForward(nn.Module):
     def forward(self) -> None:
         b = self.exec_buffers
         device = b.frame_index.device
-        _, safe_state_rows, _ = _resolve_active_rows(b, row_indices=self.row_indices)
+        _, safe_state_rows, _ = _resolve_active_state_rows(b, batch_capacity=1, row_indices=self.row_indices)
 
         latents = torch.empty((1, self.resolution.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
         b.arena.gather_region("latents", safe_state_rows, latents)
@@ -794,6 +816,7 @@ def prepare_from_modules(
     progress: Any = None,
 ) -> PreparedModel:
     """Capture Qwen-Image-Edit `VISION`, `ENCODE`, `DENOISE`, and `DECODE` graphs over shared weights."""
+    config.parameters.denoise.validate(ParameterContext(root=config.parameters))
     del progress
     params = config.parameters
     torch_device = torch.device("cuda", config.device)
@@ -1004,21 +1027,9 @@ def prepare_from_modules(
             inputs=_ENCODE_INPUTS,
         )
 
-    for patch_tokens in resolutions_by_patches:
-        name = f"denoise_b1_p{patch_tokens}"
-        forwards[name] = _QwenEditDenoiseForward(
-            denoise_modules[patch_tokens],
-            buffers,
-            patch_tokens=patch_tokens,
-            patch_dim=patch_dim,
-            prompt_dtype=config.dtype,
-        )
-        signatures[name] = GraphSignature(
-            kind="diffusion_denoise",
-            batch_capacity=1,
-            token_capacity=patch_tokens,
-            inputs=_DENOISE_INPUTS,
-        )
+    for name, forward, signature in _denoise_graphs(denoise_modules, buffers, config):
+        forwards[name] = forward
+        signatures[name] = signature
 
     decode_resolutions: dict[str, DiffusionResolutionSpec] = {}
     graph_outputs: dict[str, list[dict[str, Any]]] = {}
@@ -1104,15 +1115,17 @@ def prepare_from_modules(
             sample_res = resolutions[0]
             sample_tok = sig.token_capacity
 
-        buffers.live_rows.fill_(1)
+        batch = sig.batch_capacity
+        buffers.live_rows.fill_(batch)
         buffers.row_slot_ids.fill_(-1)
-        buffers.row_slot_ids[0] = 0
         buffers.row_generations.fill_(0)
-        buffers.row_generations[0] = 1
+        buffers.row_generations[:batch].fill_(1)
         buffers.request_state_rows.fill_(0)
-        buffers.request_state_rows[0, 0] = 1
         buffers.sampling_seed.fill_(0)
-        buffers.sampling_seed[0] = 42
+        for lane in range(batch):
+            buffers.row_slot_ids[lane] = lane
+            buffers.request_state_rows[lane, 0] = lane + 1
+            buffers.sampling_seed[lane] = 42 + lane
         buffers.image_width.fill_(sample_res.width)
         buffers.image_height.fill_(sample_res.height)
         buffers.diffusion_step_count.fill_(params.steps)
@@ -1123,11 +1136,11 @@ def prepare_from_modules(
         buffers.prefill_positions.zero_()
         buffers.vision_token_indices.fill_(-1)
         vision_state.feature_slot.fill_(-1)
-        # Seed valid lengths in state_pool row 1 so DENOISE warmup/capture has valid text_length >= 1.
-        arena.slot_view(1, "text_length").fill_(4)
-        arena.slot_view(1, "uncond_text_length").fill_(4)
-        arena.slot_view(1, "has_ref_image").fill_(0)
-        arena.slot_view(1, "ref_grid").fill_(1)
+        live_state = slice(1, batch + 1)
+        arena.region("text_length")[live_state].fill_(4)
+        arena.region("uncond_text_length")[live_state].fill_(4)
+        arena.region("has_ref_image")[live_state].fill_(0)
+        arena.region("ref_grid")[live_state].fill_(1)
 
     stream = torch.cuda.Stream(device=torch_device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id

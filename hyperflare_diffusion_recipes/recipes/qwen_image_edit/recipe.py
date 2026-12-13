@@ -9,15 +9,16 @@ memory planning run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, VisionParameters, param
+from ignition.parameters import ParameterContext, ParameterGroup, ParameterScope, RecipeParameters, VisionParameters, param
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
+    DENOISE_BATCH_CAPACITIES,
     PROMPT_ENCODER_JINJA,
     DiffusionResolutionsParameters,
     estimate_diffusion_state_row_bytes,
@@ -122,6 +123,55 @@ QWEN_IMAGE_EDIT_CHAT_TEMPLATE = (
     "{%- endif -%}"
 )
 
+
+@dataclass(frozen=True)
+class DenoiseBatchParameters(ParameterGroup):
+    """Capture single-rank denoising graphs up to the selected batch capacity."""
+
+    max_denoise_batch: int = param(
+        1,
+        flag="--max-denoise-batch",
+        group="diffusion options",
+        value_type=int,
+        choices=DENOISE_BATCH_CAPACITIES,
+        scope=ParameterScope.COMBINE,
+        help="largest single-GPU denoise batch to capture, up to --max-concurrency",
+        status_label=lambda v: f"max denoise batch {v}" if v > 1 else None,
+    )
+
+    def validate(self, context: ParameterContext) -> None:
+        params = context.root
+        batch = self.max_denoise_batch
+        if type(batch) is not int or batch not in DENOISE_BATCH_CAPACITIES:
+            raise UsageError(f"--max-denoise-batch must be one of {DENOISE_BATCH_CAPACITIES}")
+        if batch > params.max_concurrency:
+            raise UsageError("--max-denoise-batch cannot exceed --max-concurrency")
+        if batch > 1 and (
+            context.world_size not in (None, 1) or params.tensor_parallel not in (None, 1)
+            or not params.filter_world_sizes((1,), context)
+        ):
+            raise UsageError("--max-denoise-batch above 1 requires single-GPU preparation")
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        if self.max_denoise_batch == 1:
+            return costs
+        # Captures share the widest workspace. Each slot still holds one FP32 sample
+        # and BF16 references, all sized for the largest reference or output grid.
+        patches = max(r.area for r in context.root.resolutions.parsed()) // PATCH_STRIDE**2
+        extra = max(0, patches - MAX_REF_LATENT_TOKENS) * PACKED_LATENT_DIM * (4 + 2 * VISION_MAX_IMAGES)
+        return replace(
+            costs,
+            state_row_bytes=costs.state_row_bytes + extra,
+            graph_bytes=costs.graph_bytes + (self.max_denoise_batch - 1) * context.recipe.ranks[1].graph_bytes,
+        )
+
+    def manifest_parameters(self, context: ParameterContext):
+        return super().manifest_parameters(context) if self.max_denoise_batch > 1 else []
+
+    def to_dict(self, context: ParameterContext | None = None):
+        return super().to_dict(context) if self.max_denoise_batch > 1 else {}
+
+
 # Checkpoint sizes in Qwen/Qwen-Image-Edit-2509 (53.76 GiB stored BF16 safetensors;
 # ~52.7 GiB resident after dropping unused text_encoder.lm_head).
 _QWEN_IMAGE_EDIT_STORED_BYTES = 57_725_000_000
@@ -152,6 +202,7 @@ class QwenImageEditParameters(RecipeParameters):
         min_side=256,
         max_side=1536,
     )
+    denoise: DenoiseBatchParameters = DenoiseBatchParameters()
     steps: int = param(
         DEFAULT_STEPS,
         flag="--steps",
