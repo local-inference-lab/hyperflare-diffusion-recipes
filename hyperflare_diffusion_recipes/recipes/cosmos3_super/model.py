@@ -204,6 +204,20 @@ def build_unipc_bh2_tables(
     )
 
 
+class _PerImageTimeEmbedding(torch.nn.Module):
+    """Preserve the single-row FP32 reduction before rounding time embeddings to BF16."""
+
+    def __init__(self, embedder: torch.nn.Module) -> None:
+        super().__init__()
+        self.embedder = embedder
+
+    def forward(self, timesteps: torch.Tensor) -> torch.Tensor:
+        if timesteps.shape[0] == 1:
+            return self.embedder(timesteps)
+        # Even one changed BF16 value here can alter every patch in the UniPC trajectory.
+        return torch.cat([self.embedder(row) for row in timesteps.split(1)])
+
+
 class Cosmos3SuperDenoiser(Cosmos3VelocityPredictor):
     """Single-step CUDA-graph-safe CFG denoiser with exact UniPC-BH2 order-2 flow stepping."""
 
@@ -230,6 +244,7 @@ class Cosmos3SuperDenoiser(Cosmos3VelocityPredictor):
             vae_spatial_compression=vae_spatial_compression,
         )
         self.max_steps = int(max_steps)
+        self.time_embedder = _PerImageTimeEmbedding(transformer.time_embedder)
         tables = build_unipc_bh2_tables(
             max_steps=self.max_steps,
             num_train_timesteps=num_train_timesteps,
@@ -247,6 +262,20 @@ class Cosmos3SuperDenoiser(Cosmos3VelocityPredictor):
         self.register_buffer("pred_x_table", tables.pred_x, persistent=False)
         self.register_buffer("pred_m1_table", tables.pred_m1, persistent=False)
         self.register_buffer("pred_m0_table", tables.pred_m0, persistent=False)
+
+    def _select_spatial_coords(
+        self,
+        image_width: torch.Tensor | None,
+        image_height: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if len(self.resolutions) == 1 or image_width is None or image_height is None or image_width.numel() == 1:
+            return super()._select_spatial_coords(image_width, image_height)
+        # Equal patch counts can mix portrait and landscape. Padding selects row zero.
+        widths = image_width.to(self.resolution_widths).reshape(-1, 1)
+        heights = image_height.to(self.resolution_heights).reshape(-1, 1)
+        matches = (widths == self.resolution_widths) & (heights == self.resolution_heights)
+        indices = matches.to(torch.int32).argmax(dim=1)
+        return self.h_coords_table.index_select(0, indices), self.w_coords_table.index_select(0, indices)
 
     def _clamped_schedule_indices(
         self,
