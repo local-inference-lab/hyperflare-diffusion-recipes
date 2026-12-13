@@ -142,6 +142,7 @@ def prepare_from_modules(
         max_steps=params.steps,
         encode_module=encode_stage,
         denoise_builder=build_denoiser,
+        max_denoise_batch=params.max_denoise_batch,
         decode_builder=build_decoder,
         frontend=frontend,
         assets=assets,

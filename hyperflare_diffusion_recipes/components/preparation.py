@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import inspect
+from itertools import product
 import json
 from pathlib import Path
 from typing import Any
@@ -48,7 +49,7 @@ from hyperflare_diffusion_recipes.components.state_layout import (
     DiffusionStateArena,
     DiffusionStateLayout,
 )
-from hyperflare_diffusion_recipes.parameters import Resolution, diffusion_text_buckets
+from hyperflare_diffusion_recipes.parameters import DENOISE_BATCH_CAPACITIES, Resolution, diffusion_text_buckets
 
 COMPLETION_RECORD_FIELDS = 17  # 16 header/vector metadata fields + 1 token slot (token_capacity = 1).
 STATUS_INACTIVE = 0
@@ -477,19 +478,17 @@ class _DenoiseGraphForward(nn.Module):
         denoiser: nn.Module,
         buffers: DiffusionExecutionBuffers,
         *,
+        batch_capacity: int,
         patch_tokens: int,
         patch_dim: int,
-        max_text_tokens: int,
-        text_embed_dim: int,
         prompt_dtype: torch.dtype,
     ) -> None:
         super().__init__()
         self.denoiser = denoiser
         self.exec_buffers = buffers
+        self.batch_capacity = batch_capacity
         self.patch_tokens = patch_tokens
         self.patch_dim = patch_dim
-        self.max_text_tokens = max_text_tokens
-        self.text_embed_dim = text_embed_dim
         self.prompt_shape = buffers.arena.layout.region("prompt_embeds").shape
         self.prompt_dtype = prompt_dtype
         den_params = inspect.signature(denoiser.forward).parameters
@@ -497,35 +496,41 @@ class _DenoiseGraphForward(nn.Module):
             p.kind == inspect.Parameter.VAR_KEYWORD for p in den_params.values()
         )
         device = buffers.frame_index.device
-        self.noise = PhiloxGaussianNoise((1, patch_tokens, patch_dim), dtype=torch.float32).to(device)
-        self.register_buffer("row_indices", torch.arange(1, dtype=torch.int64, device=device), persistent=False)
+        self.noise = PhiloxGaussianNoise(
+            (batch_capacity, patch_tokens, patch_dim), batched_seed=True, dtype=torch.float32
+        ).to(device)
+        self.register_buffer("row_indices", torch.arange(batch_capacity, dtype=torch.int64, device=device), persistent=False)
         self.register_buffer(
             "slot_indices", torch.arange(buffers.slots, dtype=torch.int64, device=device), persistent=False
         )
 
     def forward(self) -> None:
         device = self.exec_buffers.frame_index.device
+        batch = self.batch_capacity
         state_rows, safe_state_rows, active_i32 = _resolve_active_state_rows(
-            self.exec_buffers, batch_capacity=1, row_indices=self.row_indices
+            self.exec_buffers, batch_capacity=batch, row_indices=self.row_indices
         )
 
-        prompt_embeds = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
-        text_length = torch.empty((1, 1), dtype=torch.int32, device=device)
-        stored_latents = torch.empty((1, self.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
+        prompt_embeds = torch.empty((batch, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
+        text_length = torch.empty((batch, 1), dtype=torch.int32, device=device)
+        stored_latents = torch.empty((batch, self.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
         self.exec_buffers.arena.gather_region("prompt_embeds", safe_state_rows, prompt_embeds)
         self.exec_buffers.arena.gather_region("text_length", safe_state_rows, text_length)
         self.exec_buffers.arena.gather_region("latents", safe_state_rows, stored_latents)
 
-        step_index = self.exec_buffers.diffusion_step_index[:1]
-        seed = self.exec_buffers.sampling_seed[:1]
+        # Step and seed follow submission order, unlike slot-indexed state.
+        # Inactive lanes still execute the schedule lookup inside the graph.
+        active = active_i32.bool()
+        step_index = torch.where(active, self.exec_buffers.diffusion_step_index[:batch], 0)
+        seed = self.exec_buffers.sampling_seed[:batch]
         initial_noise = self.noise(seed)
-        is_first_step = (step_index == 0).view(1, 1, 1)
+        is_first_step = (step_index == 0).view(batch, 1, 1)
         current_latents = torch.where(is_first_step, initial_noise, stored_latents)
 
         denoise_kwargs: dict[str, Any] = {
-            "text_length": text_length.reshape(1),
-            "image_width": self.exec_buffers.image_width[:1],
-            "image_height": self.exec_buffers.image_height[:1],
+            "text_length": text_length.reshape(batch),
+            "image_width": self.exec_buffers.image_width[:batch],
+            "image_height": self.exec_buffers.image_height[:batch],
         }
         if self._accepts_seed:
             denoise_kwargs["seed"] = seed
@@ -536,22 +541,22 @@ class _DenoiseGraphForward(nn.Module):
             **denoise_kwargs,
         )
 
-        next_step = (step_index + 1).reshape(1, 1).to(torch.int32)
+        next_step = (step_index + 1).reshape(batch, 1)
         self.exec_buffers.arena.scatter_region("latents", next_latents, state_rows, active_i32, allow_zero=False)
         self.exec_buffers.arena.scatter_region("step_index", next_step, state_rows, active_i32, allow_zero=False)
 
-        progress_steps = next_step.reshape(1).to(torch.int64)
+        progress_steps = next_step.reshape(batch).to(torch.int64)
         write_diffusion_completion(
             completion_records=self.exec_buffers.completion_records,
             frame_index=self.exec_buffers.frame_index,
             submission_sequence=self.exec_buffers.submission_sequence,
-            row_slot_ids=self.exec_buffers.row_slot_ids,
+            row_slot_ids=torch.where(active, self.exec_buffers.row_slot_ids[:batch], -1),
             row_generations=self.exec_buffers.row_generations,
             live_rows=self.exec_buffers.live_rows,
             consumed_tokens=progress_steps,
             generated_tokens=progress_steps,
             status_value=STATUS_RUNNING,
-            batch_capacity=1,
+            batch_capacity=batch,
             row_indices=self.row_indices,
             slot_indices=self.slot_indices,
         )
@@ -699,6 +704,7 @@ def prepare_diffusion_model(
     max_steps: int,
     encode_module: nn.Module,
     denoise_builder: Callable[[int, tuple[tuple[int, int], ...]], nn.Module],
+    max_denoise_batch: int = 1,
     decode_builder: Callable[[DiffusionResolutionSpec], nn.Module],
     frontend: Mapping[str, Any],
     assets: Mapping[str, Any],
@@ -717,12 +723,17 @@ def prepare_diffusion_model(
     """Capture `ENCODE`, `DENOISE`, and `DECODE` CUDA graphs and assemble a `PreparedModel`.
 
     Groups `resolutions` by unique `patch_tokens` to build one `DIFFUSION_DENOISE`
-    graph per patch-token capacity, captures one `DIFFUSION_ENCODE` graph per
+    graph per patch count and batch capacity, captures one `DIFFUSION_ENCODE` graph per
     prompt-token bucket, and captures one `DIFFUSION_DECODE` graph per declared
     `(width, height)` resolution writing into its registered `uint8` output buffer.
     """
     if not resolutions:
         raise ValueError("prepare_diffusion_model requires at least one resolution")
+    if type(max_denoise_batch) is not int or max_denoise_batch not in DENOISE_BATCH_CAPACITIES:
+        raise ValueError(f"max_denoise_batch must be one of {DENOISE_BATCH_CAPACITIES}")
+    if max_denoise_batch > max_active:
+        raise ValueError("max_denoise_batch cannot exceed max_active")
+    denoise_batches = tuple(b for b in DENOISE_BATCH_CAPACITIES if b <= max_denoise_batch)
     torch_device = torch.device("cuda", device)
     torch.cuda.set_device(torch_device)
 
@@ -790,20 +801,19 @@ def prepare_diffusion_model(
             inputs=_ENCODE_INPUTS,
         )
 
-    for patch_tokens, group in resolutions_by_patches.items():
-        name = f"denoise_b1_p{patch_tokens}"
+    for patch_tokens, batch in product(denoise_modules, denoise_batches):
+        name = f"denoise_b{batch}_p{patch_tokens}"
         forwards[name] = _DenoiseGraphForward(
             denoise_modules[patch_tokens],
             buffers,
+            batch_capacity=batch,
             patch_tokens=patch_tokens,
             patch_dim=patch_dim,
-            max_text_tokens=max_text_tokens,
-            text_embed_dim=text_embed_dim,
             prompt_dtype=prompt_dtype,
         )
         signatures[name] = GraphSignature(
             kind="diffusion_denoise",
-            batch_capacity=1,
+            batch_capacity=batch,
             token_capacity=patch_tokens,
             inputs=_DENOISE_INPUTS,
         )
@@ -957,6 +967,7 @@ def prepare_diffusion_model(
         "graphs": len(graphs),
         "resolutions": [spec.label for spec in resolutions],
         "text_buckets": list(resolved_buckets),
+        "denoise_batches": list(denoise_batches),
         "free_device_bytes": free_bytes,
         "total_device_bytes": total_bytes,
         "headroom_bytes": headroom_bytes,

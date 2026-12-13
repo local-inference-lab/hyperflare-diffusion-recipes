@@ -223,7 +223,8 @@ def main() -> None:
         ref_vae = copy.deepcopy(vae)
 
         params = ZImageTurboParameters(
-            max_concurrency=2,
+            max_concurrency=4,
+            max_denoise_batch=4,
             max_concurrency_limit=4,
             prefill_chunk=64,
             resolutions=DiffusionResolutionsParameters(
@@ -249,6 +250,10 @@ def main() -> None:
                     vae_spatial_compression=2,
                 )
             with prepared:
+                assert {
+                    (sig.batch_capacity, sig.token_capacity)
+                    for sig in prepared.signatures.values() if sig.kind == "diffusion_denoise"
+                } == {(1, 128), (2, 128), (4, 128)}
                 export_core(
                     prepared, images, storage, core_dir,
                     options={}, publisher=pub, staging=staging_dir,
@@ -261,7 +266,7 @@ def main() -> None:
             resolutions=((64, 32), (32, 64)), num_steps=4, shift=3.0, vae_spatial_compression=2,
         ).to(device=device).eval()
         ref_decode = ZImageTurboDecoder(ref_vae, width=64, height=32, vae_spatial_compression=2, squeeze_batch=True).to(device=device).eval()
-        for seed in (777, 778):
+        for seed in range(777, 781):
             ref_rgb = compute_eager_reference(
                 encode_mod=ref_encode, denoise_mod=ref_denoise, decode_mod=ref_decode,
                 token_ids=prompt_ids, max_text_tokens=64, bucket_len=32,
@@ -498,7 +503,6 @@ def test_e2e_export_inspect_and_serve_images(variant: str, tmp_path: Path):
     steps = meta["steps"]
     prompt = meta["prompt"]
     ref_777 = np.load(work_dir / "ref_777.npy")
-    ref_778 = np.load(work_dir / "ref_778.npy")
 
     # 1. Verify `flare inspect --json --all` on the exported core.
     inspect_proc = subprocess.run(
@@ -652,25 +656,25 @@ def test_e2e_export_inspect_and_serve_images(variant: str, tmp_path: Path):
         served_sse_png = _decode_b64_image(comp_data["b64_json"])
         assert np.array_equal(served_sse_png, ref_777)
 
-        # Multi-image `n: 2` with fixed seed: index 0 uses seed 777, index 1 uses seed 778.
-        status, _, body = _http_request(
-            f"{base_url}/v1/images/generations",
-            {
-                "prompt": prompt,
-                "size": size,
-                "output_format": "png",
-                "n": 2,
-                "seed": 777,
-                "num_inference_steps": steps,
-            },
-        )
-        assert status == 200, f"n=2 request failed ({status}): {body.decode('utf-8', errors='replace')}"
-        multi_resp = json.loads(body.decode("utf-8"))
-        assert len(multi_resp["data"]) == 2
-        img_0 = _decode_b64_image(multi_resp["data"][0]["b64_json"])
-        img_1 = _decode_b64_image(multi_resp["data"][1]["b64_json"])
-        assert np.array_equal(img_0, ref_777)
-        assert np.array_equal(img_1, ref_778)
+        # Each image must match its individual seed in request order, regardless of scheduling.
+        for count in ((2, 4) if variant == "z_image_turbo" else (2,)):
+            status, _, body = _http_request(
+                f"{base_url}/v1/images/generations",
+                {
+                    "prompt": prompt,
+                    "size": size,
+                    "output_format": "png",
+                    "n": count,
+                    "seed": 777,
+                    "num_inference_steps": steps,
+                },
+            )
+            assert status == 200, f"n={count} request failed ({status}): {body.decode('utf-8', errors='replace')}"
+            images = json.loads(body)["data"]
+            assert len(images) == count
+            for i, image in enumerate(images):
+                expected = np.load(work_dir / f"ref_{777 + i}.npy")
+                assert np.array_equal(_decode_b64_image(image["b64_json"]), expected)
     finally:
         if server_proc.poll() is None:
             server_proc.send_signal(signal.SIGTERM)

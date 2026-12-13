@@ -22,6 +22,7 @@ from ignition.parameters import (
 )
 
 STATE_ROW_ALIGNMENT = 256
+DENOISE_BATCH_CAPACITIES = (1, 2, 4)
 
 # Prompt encoder identifiers matching Helios frontend contracts.
 PROMPT_ENCODER_JINJA = "PROMPT_JINJA"

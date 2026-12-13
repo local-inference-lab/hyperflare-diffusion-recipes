@@ -190,7 +190,6 @@ class ZImageTurboDenoiser(nn.Module):
         )
         cap_freqs = torch.cat([freqs_table[axis][cap_pos_ids[:, axis]] for axis in range(3)], dim=-1).unsqueeze(0)
 
-        img_freqs_list: list[torch.Tensor] = []
         unified_freqs_list: list[torch.Tensor] = []
         for res_w, res_h in canvas_list:
             grid_h = (res_h // vae_spatial_compression) // patch_size
@@ -210,7 +209,6 @@ class ZImageTurboDenoiser(nn.Module):
             entry_img_freqs = torch.cat(
                 [freqs_table[axis][img_pos_ids[:, axis]] for axis in range(3)], dim=-1
             ).unsqueeze(0)
-            img_freqs_list.append(entry_img_freqs)
             unified_freqs_list.append(torch.cat((entry_img_freqs, cap_freqs), dim=1))
 
         if self.image_pad_len > 0:
@@ -225,9 +223,6 @@ class ZImageTurboDenoiser(nn.Module):
             img_pad_mask = torch.zeros((self.ori_image_tokens,), dtype=torch.bool)
 
         self.register_buffer("cap_freqs", cap_freqs.contiguous(), persistent=False)
-        self.register_buffer("img_freqs", img_freqs_list[0].contiguous(), persistent=False)
-        self.register_buffer("unified_freqs", unified_freqs_list[0].contiguous(), persistent=False)
-        self.register_buffer("img_freqs_table", torch.cat(img_freqs_list, dim=0).contiguous(), persistent=False)
         self.register_buffer(
             "unified_freqs_table", torch.cat(unified_freqs_list, dim=0).contiguous(), persistent=False
         )
@@ -301,17 +296,17 @@ class ZImageTurboDenoiser(nn.Module):
         image_width: torch.Tensor | None,
         image_height: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Helios groups equal patch counts, not aspect ratios. Padded rows have
+        # no matching canvas and select the first table without a host branch.
         if len(self.resolutions) == 1 or image_width is None or image_height is None:
-            return self.img_freqs, self.unified_freqs
-        w = image_width.to(device=self.resolution_widths.device, dtype=torch.int32).reshape(1)
-        h = image_height.to(device=self.resolution_heights.device, dtype=torch.int32).reshape(1)
-        matches = (self.resolution_widths == w) & (self.resolution_heights == h)
-        img_f = self.img_freqs
-        uni_f = self.unified_freqs
-        for idx in range(1, len(self.resolutions)):
-            img_f = torch.where(matches[idx], self.img_freqs_table[idx : idx + 1], img_f)
-            uni_f = torch.where(matches[idx], self.unified_freqs_table[idx : idx + 1], uni_f)
-        return img_f, uni_f
+            unified = self.unified_freqs_table[:1]
+        else:
+            widths = image_width.to(self.resolution_widths).reshape(-1, 1)
+            heights = image_height.to(self.resolution_heights).reshape(-1, 1)
+            matches = (widths == self.resolution_widths) & (heights == self.resolution_heights)
+            indices = matches.to(torch.int32).argmax(dim=1)
+            unified = self.unified_freqs_table.index_select(0, indices)
+        return unified[:, : self.total_image_tokens], unified
 
     def predict_velocity(
         self,

@@ -9,7 +9,7 @@ memory planning run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
@@ -17,6 +17,7 @@ from ignition.parameters import ParameterScope, RecipeParameters, param
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
+    DENOISE_BATCH_CAPACITIES,
     PROMPT_ENCODER_JINJA,
     DiffusionResolutionsParameters,
     estimate_diffusion_state_row_bytes,
@@ -56,11 +57,31 @@ _DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
 class ZImageTurboParameters(RecipeParameters):
     """Preparation parameters for single-GPU Z-Image-Turbo text-to-image serving."""
 
+    def adjust_rank_costs(self, costs: RankCosts, context) -> RankCosts:
+        costs = super().adjust_rank_costs(costs, context)
+        # Serialized graphs share one pool. Budget its peak at the widest batch,
+        # not the sum of the widths. Each request still owns one state row.
+        return replace(costs, graph_bytes=costs.graph_bytes * self.max_denoise_batch)
+
     resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
         catalog=DEFAULT_RESOLUTIONS,
         spatial_multiple=CANVAS_MULTIPLE,
         min_side=256,
         max_side=2048,
+    )
+    max_denoise_batch: int = param(
+        1,
+        flag="--max-denoise-batch",
+        group="diffusion options",
+        value_type=int,
+        choices=DENOISE_BATCH_CAPACITIES,
+        min_value=1,
+        max_attr="max_concurrency",
+        manifest_key="max_denoise_batch",
+        dict_key="max_denoise_batch",
+        scope=ParameterScope.COMBINE,
+        help="largest denoise batch to capture, up to --max-concurrency (default: 1)",
+        status_label=lambda v: f"max denoise batch {v}",
     )
     steps: int = param(
         DEFAULT_STEPS,

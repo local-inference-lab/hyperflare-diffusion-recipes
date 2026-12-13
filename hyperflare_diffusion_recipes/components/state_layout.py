@@ -253,7 +253,8 @@ class DiffusionStateArena:
 
             return gather_rows(source, rows, destination)
         idx = rows.to(device=source.device, dtype=torch.int64)
-        destination.copy_(source.index_select(0, idx))
+        # Smaller patch profiles occupy a prefix of each maximum-size latent row.
+        torch.index_select(source[:, : destination.shape[1]], 0, idx, out=destination)
         return destination
 
     def scatter_region(
@@ -284,4 +285,5 @@ class DiffusionStateArena:
         in_bounds = (idx >= 0) if allow_zero else (idx > 0)
         mask = active.to(device=destination.device).bool() & in_bounds & (idx < limit)
         if mask.any():
-            destination[idx[mask]] = source.to(device=destination.device, dtype=destination.dtype)[mask]
+            values = source.to(device=destination.device, dtype=destination.dtype)
+            destination[idx[mask], : values.shape[1]] = values[mask]

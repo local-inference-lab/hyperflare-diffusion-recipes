@@ -58,6 +58,18 @@ GPU and native serving tests require a CUDA device, a `flare` binary on `PATH`
 (or set via `FLARE_BIN`), and the test opt-in environment variables checked in
 each suite.
 
+## Z-Image-Turbo denoising batches
+
+Add `--max-denoise-batch 4 --max-concurrency 4` to the export command to
+capture denoising graphs for batches of 1, 2 and 4 images per patch count.
+Use `--max-denoise-batch 2` for batches of 1 and 2, or omit the flag for
+single-image graphs. Larger batches require more capture memory.
+
+Helios can group images from a request with `n > 1` or from separate requests,
+including different aspect ratios with the same patch count. The scheduler
+chooses the batch size. Encoding and decoding still run one image at a time.
+Batched CUDA replay and native serving require hardware qualification.
+
 ## Licensing and contributions
 
 Project code is licensed under the [Apache License 2.0](LICENSE). Contributions
