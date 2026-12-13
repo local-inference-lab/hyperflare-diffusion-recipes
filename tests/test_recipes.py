@@ -203,7 +203,8 @@ def test_minimax_h3_image_text_encoder_matches_full_qwen3vl_layer():
     assert torch.equal(actual, ref)
 
 
-def test_minimax_h3_image_denoiser_matches_diffusers_transformer_and_scheduler():
+@pytest.mark.parametrize("text_capacity", [5, 64])
+def test_minimax_h3_image_denoiser_matches_diffusers_transformer_and_scheduler(text_capacity):
     torch.manual_seed(0)
     transformer = MiniMaxH3ImageTransformer2DModel(
         num_attention_heads=4,
@@ -228,7 +229,7 @@ def test_minimax_h3_image_denoiser_matches_diffusers_transformer_and_scheduler()
         transformer,
         width=64,
         height=64,
-        text_seq_len=text_seq_len,
+        text_seq_len=text_capacity,
         spatial_compression_ratio=16,
     ).eval()
 
@@ -236,6 +237,8 @@ def test_minimax_h3_image_denoiser_matches_diffusers_transformer_and_scheduler()
     packed_ours = patchify_minimax_image_latents(latents_4d, patch_size=(1, 2, 2))
     packed_ref = packed_ours.clone()
     prompt_embeds = torch.randn((1, text_seq_len, 24), dtype=torch.float32)
+    padded_prompt = torch.nn.functional.pad(prompt_embeds, (0, 0, 0, text_capacity - text_seq_len))
+    text_length = torch.tensor([text_seq_len], dtype=torch.int32) if text_capacity > text_seq_len else None
 
     text_tags = torch.full((text_seq_len,), MINIMAX_H3_TEXT_TAG, dtype=torch.long)
     position_ids, token_tags, image_indices, text_indices, _ = build_image_packed_sequence(
@@ -262,8 +265,10 @@ def test_minimax_h3_image_denoiser_matches_diffusers_transformer_and_scheduler()
                 return_dict=False,
             )[0]
             packed_ref = scheduler.step(ref_vel.float(), t_val, packed_ref, return_dict=False)[0]
-            packed_ours = denoiser(packed_ours, prompt_embeds, torch.tensor(step_idx, dtype=torch.int32))
-            assert torch.allclose(packed_ours, packed_ref, atol=1e-5, rtol=0.0)
+            packed_ours = denoiser(
+                packed_ours, padded_prompt, torch.tensor(step_idx, dtype=torch.int32), text_length=text_length
+            )
+            torch.testing.assert_close(packed_ours, packed_ref, atol=1e-5, rtol=0.0)
 
 
 def test_minimax_h3_image_decoder_matches_diffusers_vae():

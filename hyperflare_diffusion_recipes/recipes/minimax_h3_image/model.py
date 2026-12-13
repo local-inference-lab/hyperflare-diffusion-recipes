@@ -376,7 +376,16 @@ class MiniMaxH3ImageDenoiser(nn.Module):
         context_dtype = self.transformer.context_embedder.weight.dtype
         image_embeds = self.transformer.proj_in(latents.to(proj_in_dtype))
         text_embeds = self.transformer.context_embedder(prompt_embeds.to(context_dtype))
-        text_embeds = self.transformer.token_refiner(text_embeds)
+        refiner = self.transformer.token_refiner
+        if attention_mask is None:
+            text_embeds = refiner(text_embeds)
+        else:
+            # Diffusers refines unpadded prompts. Only the attention submodule accepts a key mask.
+            text_mask = attention_mask[..., : self.text_seq_len]
+            for block in refiner.refiner_blocks:
+                text_embeds = text_embeds + block.attn(block.norm1(text_embeds), attention_mask=text_mask)
+                text_embeds = text_embeds + block.ff(block.norm2(text_embeds))
+            text_embeds = refiner.final_norm(text_embeds)
 
         hidden_states = torch.cat((text_embeds, image_embeds.to(text_embeds.dtype)), dim=1)
 
