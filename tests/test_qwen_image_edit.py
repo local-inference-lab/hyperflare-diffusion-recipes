@@ -35,6 +35,7 @@ import torch
 from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLConfig
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 
+from hyperflare_diffusion_recipes.components.mxfp8 import PackedMXFP8Linear, quantize_diffusion_linears
 from hyperflare_diffusion_recipes.components.preparation import (
     STATUS_ERROR,
     STATUS_FINISHED,
@@ -275,6 +276,24 @@ def _make_qwen_patches_from_rgb(
                     pixels[p] = patch_t2
                     p += 1
     return pixels, pos_ids, interp_idx, interp_w, torch.tensor([n_patches], dtype=torch.int32)
+
+
+def test_edit_packs_both_attention_streams_without_quantizing_vision_or_modulation():
+    vl, dit, _ = _build_synthetic_modules(dtype=torch.bfloat16)
+    block = dit.transformer_blocks[0]
+    biases = [torch.cat([getattr(block.attn, name).bias for name in names]) for names in (
+        ("to_q", "to_k", "to_v"), ("add_q_proj", "add_k_proj", "add_v_proj"),
+    )]
+    visual = tuple(vl.model.visual.parameters())
+    quantize_diffusion_linears(
+        QwenImageEditParameters(quantization="mxfp8"), vl.model.language_model,
+        dit.transformer_blocks, device=torch.device("cpu"),
+    )
+    for projection, bias in zip((block.attn.to_qkv, block.attn.to_added_qkv), biases, strict=True):
+        assert isinstance(projection, PackedMXFP8Linear)
+        assert torch.equal(projection.bias, bias)
+    assert isinstance(block.img_mod[1], torch.nn.Linear) and isinstance(block.txt_mod[1], torch.nn.Linear)
+    assert list(map(id, visual)) == list(map(id, vl.model.visual.parameters()))
 
 
 def test_recipe_registration_parameters_and_chat_template():

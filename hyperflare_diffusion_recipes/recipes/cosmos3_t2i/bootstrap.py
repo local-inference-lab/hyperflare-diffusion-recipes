@@ -19,6 +19,7 @@ and `AutoencoderKLWan` decoder.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, fields as dataclass_fields
 import hashlib
 import json
@@ -57,6 +58,10 @@ import torch.nn as nn
 from hyperflare_diffusion_recipes.components.mxfp8 import (
     MXFP8Linear,
     MXFP8WorkspacePool,
+    declare_mxfp8_linears,
+    mxfp8_aligned,
+    pack_mxfp8_gate_up,
+    pack_mxfp8_qkv,
     quantize_module_linears_to_mxfp8,
 )
 from hyperflare_diffusion_recipes.components.omni_text import (
@@ -70,6 +75,7 @@ from hyperflare_diffusion_recipes.components.omni_text import (
     page_bytes,
 )
 from hyperflare_diffusion_recipes.components.philox import PhiloxGaussianNoise
+from hyperflare_diffusion_recipes.components.prefix_kv import gather_prefix, scatter_prefix
 from hyperflare_diffusion_recipes.components.preparation import (
     STATUS_FINISHED,
     STATUS_RUNNING,
@@ -152,8 +158,10 @@ _OMNI_DIFFUSION_DECODE_INPUTS: tuple[str, ...] = (
 _MESSAGE_END_EMIT_PATTERN = re.compile(r"(<\|im_end\|>\\n['\"]\s*-?\}\})")
 
 
-def is_cosmos3_quantized_linear_name(module_name: str) -> bool:
-    """Return True when `module_name` identifies a Cosmos3 decoder-layer attention or MLP linear."""
+def is_cosmos3_quantized_linear(module_name: str, module: nn.Module) -> bool:
+    """Select aligned decoder projections, including packed weights awaiting a bias shard."""
+    if not isinstance(module, (nn.Linear, MXFP8Linear)) or not mxfp8_aligned(module):
+        return False
     parts = module_name.split(".")
     if len(parts) != 4 or parts[0] != "layers" or not parts[1].isdigit():
         return False
@@ -299,6 +307,63 @@ def declare_cosmos3_weights(
     return declare_weights(roots, components=components, layers=("layers",))
 
 
+def declare_cosmos3_projections(session, arena, encoder, text_decoders, buckets, image_shapes):
+    """Use the same projection plans for paged text, diffusion prefixes and CFG branches."""
+    text_rows = {decoder.tokens for decoder in text_decoders}
+    text_rows.update(encoder.spliced_length(bucket) for bucket in buckets)
+    image_rows = set(image_shapes)
+    catalog = []
+    for layer in encoder.layers:
+        for name, projection in layer.named_modules():
+            if isinstance(projection, MXFP8Linear):
+                generation = name.startswith(("self_attn.to_add", "self_attn.add_", "mlp_moe_gen."))
+                catalog.append((projection, image_rows if generation else text_rows))
+    declare_mxfp8_linears(session, catalog, arena)
+
+
+def pack_cosmos3_layer(layer, pool):
+    """Pack the shared text and generation projections without changing ReLU-squared MLPs."""
+    pack_mxfp8_qkv(layer.self_attn, pool)
+    pack_mxfp8_qkv(layer.self_attn, pool, added=True)
+    for attr in ("mlp", "mlp_moe_gen"):
+        mlp = getattr(layer, attr)
+        if hasattr(mlp, "gate_proj"):
+            setattr(layer, attr, pack_mxfp8_gate_up(mlp, ("gate_proj", "up_proj", "down_proj"), pool))
+
+
+def _load_packed_groups(transformer, shards, pool):
+    """Read sibling rows across shard boundaries before allocating persistent MXFP8 planes."""
+    consumed = set()
+    with ExitStack() as stack:
+        readers = {}
+        for path in shards:
+            reader = stack.enter_context(safe_open(str(path), framework="pt", device="cpu"))
+            readers.update(dict.fromkeys(reader.keys(), reader))
+        for index, layer in enumerate(transformer.layers):
+            groups = [
+                ("self_attn", ("to_q", "to_k", "to_v")),
+                ("self_attn", ("add_q_proj", "add_k_proj", "add_v_proj")),
+            ]
+            for attr in ("mlp", "mlp_moe_gen"):
+                if hasattr(getattr(layer, attr), "gate_proj"):
+                    groups.append((attr, ("gate_proj", "up_proj")))
+            for attr, names in groups:
+                parent = getattr(layer, attr)
+                if not all(mxfp8_aligned(getattr(parent, name)) for name in names):
+                    continue
+                for name in names:
+                    linear = getattr(parent, name)
+                    for field, param in linear.named_parameters():
+                        key = f"layers.{index}.{attr}.{name}.{field}"
+                        tensor = readers[key].get_tensor(key)
+                        if tensor.shape != param.shape:
+                            raise RuntimeError(f"shape mismatch for {key}: expected {param.shape}, got {tensor.shape}")
+                        setattr(linear, field, nn.Parameter(tensor, requires_grad=False))
+                        consumed.add(key)
+            pack_cosmos3_layer(layer, pool)
+    return consumed
+
+
 def load_cosmos3_transformer_streaming(
     transformer_dir: str | Path,
     *,
@@ -313,10 +378,11 @@ def load_cosmos3_transformer_streaming(
     Constructs the module graph on the `meta` device, drops only audio (`audio_*`) and
     action (`action_*`) heads while keeping `norm` and `lm_head` for autoregressive text
     generation, then streams safetensors shards one tensor at a time. When
-    `quantization == "mxfp8"`, every decoder-layer understanding and generation attention/MLP
-    `nn.Linear` is replaced immediately with `MXFP8Linear` while `embed_tokens`, `norm`,
+    `quantization == "mxfp8"`, decoder-layer attention and MLP projections with 32-aligned
+    inputs and outputs use `MXFP8Linear`. Unaligned projections, `embed_tokens`, `norm`,
     `lm_head`, `proj_in`, `proj_out`, and `norm_moe_gen` remain BF16 and `time_embedder`
-    remains FP32.
+    remains FP32. QKV and SwiGLU input pairs are read together across shard boundaries,
+    with only one layer of source projections live at a time.
     """
     if quantization not in QUANTIZATION_CHOICES:
         raise ValueError(f"unsupported quantization {quantization!r}; expected one of {QUANTIZATION_CHOICES}")
@@ -344,32 +410,31 @@ def load_cosmos3_transformer_streaming(
 
     shards = _discover_safetensors_shards(directory)
     pending_biases: dict[str, torch.Tensor] = {}
+    packed_keys = _load_packed_groups(transformer, shards, workspace_pool) if quantization == "mxfp8" else set()
 
     for shard_path in shards:
         with safe_open(str(shard_path), framework="pt", device="cpu") as reader:
             for key in reader.keys():
-                if _is_unused_cosmos3_key(key):
+                if key in packed_keys or _is_unused_cosmos3_key(key):
                     continue
                 if "." in key:
                     module_path, attr_name = key.rsplit(".", 1)
                 else:
                     module_path, attr_name = "", key
 
-                if quantization == "mxfp8" and is_cosmos3_quantized_linear_name(module_path):
-                    parent_path, _, linear_attr = module_path.rpartition(".")
-                    parent_mod = transformer.get_submodule(parent_path) if parent_path else transformer
-                    target_mod = getattr(parent_mod, linear_attr)
+                owner = transformer.get_submodule(module_path) if module_path else transformer
+                if quantization == "mxfp8" and is_cosmos3_quantized_linear(module_path, owner):
                     cpu_tensor = reader.get_tensor(key)
 
                     if attr_name == "weight":
-                        if not isinstance(target_mod, nn.Linear):
+                        if not isinstance(owner, nn.Linear):
                             raise RuntimeError(
-                                f"expected nn.Linear at {module_path!r}, found {type(target_mod).__name__}"
+                                f"expected nn.Linear at {module_path!r}, found {type(owner).__name__}"
                             )
-                        if tuple(cpu_tensor.shape) != tuple(target_mod.weight.shape):
+                        if tuple(cpu_tensor.shape) != tuple(owner.weight.shape):
                             raise RuntimeError(
                                 f"shape mismatch for {key!r}: checkpoint has {tuple(cpu_tensor.shape)}, "
-                                f"model expects {tuple(target_mod.weight.shape)}"
+                                f"model expects {tuple(owner.weight.shape)}"
                             )
                         quantized = MXFP8Linear.from_bf16_tensor(
                             cpu_tensor,
@@ -381,7 +446,7 @@ def load_cosmos3_transformer_streaming(
                         deferred_bias = pending_biases.pop(module_path, None)
                         if deferred_bias is not None:
                             quantized.bias = nn.Parameter(deferred_bias, requires_grad=False)
-                        setattr(parent_mod, linear_attr, quantized)
+                        transformer.set_submodule(module_path, quantized)
                         continue
 
                     if attr_name == "bias":
@@ -389,13 +454,12 @@ def load_cosmos3_transformer_streaming(
                             cpu_tensor, device=torch_device, dtype=torch.bfloat16, core_storage=core_storage
                         )
                         del cpu_tensor
-                        if isinstance(target_mod, MXFP8Linear):
-                            target_mod.bias = nn.Parameter(bias_tensor, requires_grad=False)
+                        if isinstance(owner, MXFP8Linear):
+                            owner.bias = nn.Parameter(bias_tensor, requires_grad=False)
                         else:
                             pending_biases[module_path] = bias_tensor
                         continue
 
-                owner = transformer.get_submodule(module_path) if module_path else transformer
                 existing = owner._parameters.get(attr_name)
                 if existing is None:
                     raise KeyError(f"unexpected checkpoint parameter {key!r} not present on Cosmos3OmniTransformer")
@@ -570,7 +634,8 @@ def _estimate_decode_weight_bytes(transformer: Cosmos3OmniTransformer) -> int:
     for layer in transformer.layers:
         add_module(layer.input_layernorm)
         attn = layer.self_attn
-        for attr in ("to_q", "to_k", "to_v", "norm_q", "norm_k", "to_out"):
+        qkv = ("to_qkv",) if hasattr(attn, "to_qkv") else ("to_q", "to_k", "to_v")
+        for attr in (*qkv, "norm_q", "norm_k", "to_out"):
             add_module(getattr(attn, attr))
         add_module(layer.post_attention_layernorm)
         add_module(layer.mlp)
@@ -653,14 +718,12 @@ class _OmniDiffusionEncodeForward(nn.Module):
         buffers: _OmniDiffusionBuffers,
         *,
         token_capacity: int,
-        max_text_tokens: int,
         prompt_dtype: torch.dtype,
     ) -> None:
         super().__init__()
         self.encoder = encoder
         self.diff_buffers = buffers
         self.token_capacity = int(token_capacity)
-        self.max_text_tokens = int(max_text_tokens)
         self.prompt_dtype = prompt_dtype
         device = buffers.frame_index.device
         self.register_buffer("row_indices", torch.arange(1, dtype=torch.int64, device=device), persistent=False)
@@ -687,17 +750,10 @@ class _OmniDiffusionEncodeForward(nn.Module):
             raw_length, token_capacity=self.token_capacity
         ).reshape(1, 1)
 
-        if encoded.shape[1] < self.max_text_tokens:
-            pad_len = self.max_text_tokens - encoded.shape[1]
-            pad = torch.zeros((1, pad_len, *encoded.shape[2:]), dtype=self.prompt_dtype, device=encoded.device)
-            prompt_embeds = torch.cat((encoded, pad), dim=1).contiguous()
-        else:
-            prompt_embeds = encoded[:, : self.max_text_tokens].contiguous()
-
         seed = self.diff_buffers.diffusion_sampling_seed[:1].reshape(1, 1).to(torch.int64)
         zero_step = torch.zeros((1, 1), dtype=torch.int32, device=encoded.device)
 
-        self.diff_buffers.arena.scatter_region("prompt_embeds", prompt_embeds, state_rows, active_i32, allow_zero=False)
+        scatter_prefix(self.diff_buffers.arena, "prompt_embeds", state_rows, active_i32, encoded)
         self.diff_buffers.arena.scatter_region("text_length", effective_length, state_rows, active_i32, allow_zero=False)
         self.diff_buffers.arena.scatter_region("step_index", zero_step, state_rows, active_i32, allow_zero=False)
         self.diff_buffers.arena.scatter_region("seed", seed, state_rows, active_i32, allow_zero=False)
@@ -728,15 +784,12 @@ class _OmniDiffusionDenoiseForward(nn.Module):
         *,
         patch_tokens: int,
         patch_dim: int,
-        prompt_dtype: torch.dtype,
     ) -> None:
         super().__init__()
         self.denoiser = denoiser
         self.diff_buffers = buffers
         self.patch_tokens = int(patch_tokens)
         self.patch_dim = int(patch_dim)
-        self.prompt_shape = buffers.arena.layout.region("prompt_embeds").shape
-        self.prompt_dtype = prompt_dtype
         device = buffers.frame_index.device
         self.noise = PhiloxGaussianNoise((1, self.patch_tokens, self.patch_dim), dtype=torch.float32).to(device)
         self.register_buffer("row_indices", torch.arange(1, dtype=torch.int64, device=device), persistent=False)
@@ -750,10 +803,11 @@ class _OmniDiffusionDenoiseForward(nn.Module):
             self.diff_buffers, batch_capacity=1, row_indices=self.row_indices
         )
 
-        prompt_embeds = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
+        prompt_embeds = gather_prefix(
+            self.diff_buffers.arena, "prompt_embeds", safe_state_rows, self.denoiser.text_seq_len, self.patch_tokens,
+        )
         text_length = torch.empty((1, 1), dtype=torch.int32, device=device)
         stored_latents = torch.empty((1, self.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
-        self.diff_buffers.arena.gather_region("prompt_embeds", safe_state_rows, prompt_embeds)
         self.diff_buffers.arena.gather_region("text_length", safe_state_rows, text_length)
         self.diff_buffers.arena.gather_region("latents", safe_state_rows, stored_latents)
 
@@ -1052,15 +1106,14 @@ def prepare_from_modules(
                 initial_bytes=initial_bytes,
                 core_storage=core_storage,
             )
+            for layer in transformer.layers:
+                pack_cosmos3_layer(layer, workspace_pool)
             quantize_module_linears_to_mxfp8(
                 transformer,
                 workspace_pool=workspace_pool,
-                predicate=lambda name, _mod: is_cosmos3_quantized_linear_name(name),
+                predicate=is_cosmos3_quantized_linear,
                 core_storage=core_storage,
             )
-        initial_ws_ptr = workspace_pool.buffer.untyped_storage().data_ptr()
-    else:
-        initial_ws_ptr = None
 
     if core_storage is not None:
         _move_module_persistent(transformer, device=torch_device, core_storage=core_storage, skip_resident=True)
@@ -1114,7 +1167,7 @@ def prepare_from_modules(
     completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + 1), device=torch_device)
 
     # 2. Allocate fixed-size diffusion slot arena and dedicated diffusion input buffers.
-    prompt_shape = (max_text_tokens, num_layers, 2, num_kv_heads, head_dim)
+    prompt_shape = (num_layers, 2, 1, num_kv_heads, max_text_tokens, head_dim)
     diff_layout = DiffusionStateLayout.from_diffusion_specs(
         prompt_shape=prompt_shape,
         latent_shape=(max_patch_tokens, patch_dim),
@@ -1122,7 +1175,7 @@ def prepare_from_modules(
         latent_dtype=torch.float32,
     )
     # Allocate diffusion_state_pool in fixed storage (storage=None) rather than dynamic STATE_ROWS
-    # so text continuation snapshots stay compact and independent of 128 MiB diffusion slots.
+    # so text continuation snapshots stay independent of the diffusion slot capacity.
     diff_arena = DiffusionStateArena.allocate(diff_layout, 1 + slots, torch_device, storage=None)
     diff_buffers = _OmniDiffusionBuffers(
         frame_index=frame,
@@ -1343,7 +1396,6 @@ def prepare_from_modules(
             encode_stage,
             diff_buffers,
             token_capacity=bucket,
-            max_text_tokens=max_text_tokens,
             prompt_dtype=config.dtype,
         )
         signatures[name] = GraphSignature(
@@ -1362,7 +1414,6 @@ def prepare_from_modules(
             diff_buffers,
             patch_tokens=patch_tokens,
             patch_dim=patch_dim,
-            prompt_dtype=config.dtype,
         )
         signatures[name] = GraphSignature(
             kind="diffusion_denoise",
@@ -1397,9 +1448,13 @@ def prepare_from_modules(
             )
         ]
 
-    # 6. Tune b12x paged attention plans, release preparation scratch, and capture all graphs.
+    # Tune the complete catalog before binding the shared serving workspace.
+    if workspace_pool is not None:
+        declare_cosmos3_projections(session, arena, encode_stage, text_decoders, resolved_diff_buckets, denoise_modules)
     tuning = session.tune(show_progress=False)
     arena.release_preparation()
+    if workspace_pool is not None:
+        initial_ws_ptr = workspace_pool.buffer.untyped_storage().data_ptr()
 
     # Tag all integer/byte non-pointer buffers and quantized weights as numeric before capture/export.
     all_buffers: dict[str, torch.Tensor] = dict(

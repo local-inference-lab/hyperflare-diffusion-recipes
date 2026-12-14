@@ -56,6 +56,7 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
 )
 
 from hyperflare_diffusion_recipes.components.flow_matching import unit_range_rgb_to_uint8_hwc
+from hyperflare_diffusion_recipes.components.mxfp8 import fused_gated_residual, project_qkv
 from hyperflare_diffusion_recipes.components.preparation import (
     STATUS_ERROR,
     STATUS_RUNNING,
@@ -1352,19 +1353,21 @@ class QwenEditDenoiser(nn.Module):
             txt_mod1, txt_mod2 = block.txt_mod(temb).chunk(2, dim=-1)
 
             img_shift1, img_scale1, img_gate1 = img_mod1.chunk(3, dim=-1)
-            img_modulated = block.img_norm1(hidden_states) * (1 + img_scale1.unsqueeze(1)) + img_shift1.unsqueeze(1)
-
             txt_shift1, txt_scale1, txt_gate1 = txt_mod1.chunk(3, dim=-1)
-            txt_modulated = block.txt_norm1(encoder_hidden_states) * (1 + txt_scale1.unsqueeze(1)) + txt_shift1.unsqueeze(1)
-
             attn = block.attn
-            img_q = attn.norm_q(attn.to_q(img_modulated).view(1, self.total_img_tokens, self.num_heads, self.head_dim))
-            img_k = attn.norm_k(attn.to_k(img_modulated).view(1, self.total_img_tokens, self.num_heads, self.head_dim))
-            img_v = attn.to_v(img_modulated).view(1, self.total_img_tokens, self.num_heads, self.head_dim)
-
-            txt_q = attn.norm_added_q(attn.add_q_proj(txt_modulated).view(1, seq_txt, self.num_heads, self.head_dim))
-            txt_k = attn.norm_added_k(attn.add_k_proj(txt_modulated).view(1, seq_txt, self.num_heads, self.head_dim))
-            txt_v = attn.add_v_proj(txt_modulated).view(1, seq_txt, self.num_heads, self.head_dim)
+            img_q, img_k, img_v = project_qkv(
+                attn, hidden_states, norm=block.img_norm1, scale=img_scale1.unsqueeze(1), shift=img_shift1.unsqueeze(1),
+            )
+            txt_q, txt_k, txt_v = project_qkv(
+                attn, encoder_hidden_states, added=True, norm=block.txt_norm1,
+                scale=txt_scale1.unsqueeze(1), shift=txt_shift1.unsqueeze(1),
+            )
+            img_q = attn.norm_q(img_q.view(1, self.total_img_tokens, self.num_heads, self.head_dim))
+            img_k = attn.norm_k(img_k.view(1, self.total_img_tokens, self.num_heads, self.head_dim))
+            img_v = img_v.view(1, self.total_img_tokens, self.num_heads, self.head_dim)
+            txt_q = attn.norm_added_q(txt_q.view(1, seq_txt, self.num_heads, self.head_dim))
+            txt_k = attn.norm_added_k(txt_k.view(1, seq_txt, self.num_heads, self.head_dim))
+            txt_v = txt_v.view(1, seq_txt, self.num_heads, self.head_dim)
 
             img_q = apply_rotary_emb_qwen(img_q, img_freqs, use_real=False)
             img_k = apply_rotary_emb_qwen(img_k, img_freqs, use_real=False)
@@ -1409,16 +1412,16 @@ class QwenEditDenoiser(nn.Module):
             txt_attn_out = attn.to_add_out(joint_out[:, :seq_txt, :].contiguous())
             img_attn_out = attn.to_out[0](joint_out[:, seq_txt:, :].contiguous())
 
-            hidden_states = hidden_states + img_gate1.unsqueeze(1) * img_attn_out
-            encoder_hidden_states = encoder_hidden_states + txt_gate1.unsqueeze(1) * txt_attn_out
+            hidden_states = fused_gated_residual(hidden_states, img_gate1.unsqueeze(1), img_attn_out)
+            encoder_hidden_states = fused_gated_residual(encoder_hidden_states, txt_gate1.unsqueeze(1), txt_attn_out)
 
             img_shift2, img_scale2, img_gate2 = img_mod2.chunk(3, dim=-1)
             img_mod_out2 = block.img_norm2(hidden_states) * (1 + img_scale2.unsqueeze(1)) + img_shift2.unsqueeze(1)
-            hidden_states = hidden_states + img_gate2.unsqueeze(1) * block.img_mlp(img_mod_out2)
+            hidden_states = fused_gated_residual(hidden_states, img_gate2.unsqueeze(1), block.img_mlp(img_mod_out2))
 
             txt_shift2, txt_scale2, txt_gate2 = txt_mod2.chunk(3, dim=-1)
             txt_mod_out2 = block.txt_norm2(encoder_hidden_states) * (1 + txt_scale2.unsqueeze(1)) + txt_shift2.unsqueeze(1)
-            encoder_hidden_states = encoder_hidden_states + txt_gate2.unsqueeze(1) * block.txt_mlp(txt_mod_out2)
+            encoder_hidden_states = fused_gated_residual(encoder_hidden_states, txt_gate2.unsqueeze(1), block.txt_mlp(txt_mod_out2))
 
         out_hidden = dit.norm_out(hidden_states[:, :n_out, :], temb)
         return dit.proj_out(out_hidden)

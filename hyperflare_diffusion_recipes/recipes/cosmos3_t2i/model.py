@@ -13,7 +13,7 @@ over one shared set of resident weights:
 - `Cosmos3TextPrefixEncoder` (`DIFFUSION_ENCODE`): optionally splices the constant
   Cosmos3 image system prefix and `<|im_end|><|vision_start|>` suffix in-graph on GPU,
   runs only the causal understanding pathway, and packs per-layer `(k_und_for_gen, v_und)`
-  KV tensors into `(B, T_out, num_layers, 2, num_kv_heads, head_dim)`.
+  KV tensors into `(num_layers, 2, B, num_kv_heads, capacity, head_dim)`.
 - `Cosmos3DistilledDenoiser` (`DIFFUSION_DENOISE`): executes only the generation pathway
   with device-side 3D vision mRoPE and masked GQA cross-attention over cached text prefix
   KV, followed by a deterministic 4-step Philox SDE update matching
@@ -36,6 +36,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from hyperflare_diffusion_recipes.components.flow_matching import unit_range_rgb_to_uint8_hwc
+from hyperflare_diffusion_recipes.components.mxfp8 import project_qkv
 from hyperflare_diffusion_recipes.components.omni_text import (
     OmniTextPool,
     PreparedPagedAttention,
@@ -44,6 +45,7 @@ from hyperflare_diffusion_recipes.components.omni_text import (
     compute_kv_write_slots_and_seqlens,
 )
 from hyperflare_diffusion_recipes.components.philox import PhiloxGaussianNoise, philox_normal
+from hyperflare_diffusion_recipes.components.prefix_kv import prefix_buffer, qk_rmsnorm_3d_rope_kv_stage
 from hyperflare_diffusion_recipes.recipes.cosmos3_t2i.recipe import (
     DEFAULT_MAX_TEXT_TOKENS,
     DISTILLED_SIGMAS,
@@ -302,9 +304,10 @@ class Cosmos3TextDecoder(nn.Module):
             normed = layer.input_layernorm(hidden)
             attn = layer.self_attn
 
-            q = attn.to_q(normed).view(self.tokens, self.num_attention_heads, self.head_dim)
-            k = attn.to_k(normed).view(self.tokens, self.num_key_value_heads, self.head_dim)
-            v = attn.to_v(normed).view(self.tokens, self.num_key_value_heads, self.head_dim)
+            q, k, v = project_qkv(attn, normed)
+            q = q.view(self.tokens, self.num_attention_heads, self.head_dim)
+            k = k.view(self.tokens, self.num_key_value_heads, self.head_dim)
+            v = v.view(self.tokens, self.num_key_value_heads, self.head_dim)
 
             q = attn.norm_q(q)
             k = attn.norm_k(k)
@@ -336,7 +339,7 @@ class Cosmos3TextPrefixEncoder(nn.Module):
 
     Runs only the understanding stream (`embed_tokens`, `rotary_emb`, and each layer's
     understanding attention and MLP) over static-shape `(B, T)` prompt token IDs and
-    returns `(B, T_out, num_layers, 2, num_kv_heads, head_dim)` holding `(k_und_for_gen, v_und)`.
+    returns layer-major SDPA planes holding `(k_und_for_gen, v_und)`.
     When `prefix_ids` and/or `suffix_ids` are supplied, splices `prefix_ids` before
     `input_ids[:, :body_len]` and `suffix_ids` immediately after `input_ids[:, :body_len]`
     entirely on device with zero host sync so diffusion prompts share the unmodified
@@ -459,8 +462,9 @@ class Cosmos3TextPrefixEncoder(nn.Module):
         vision_state: Any = None,
         deepstack_layers: int = 3,
         return_mrope_offset: bool = False,
+        image_tokens: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Encode `(B, T)` token IDs into `(B, T_out, num_layers, 2, num_kv_heads, head_dim)` prefix KV.
+        """Encode padded text planes, optionally reserving an image tail for direct denoising.
 
         Optionally splices 3-D mRoPE `positions` `(B, T, 3)` and per-token `vision_token_indices`
         `(B, T)` around `prefix_ids` and `suffix_ids`, injects packed `VisionState.arena` features
@@ -598,14 +602,17 @@ class Cosmos3TextPrefixEncoder(nn.Module):
         cos_u = cos_und.unsqueeze(2)
         sin_u = sin_und.unsqueeze(2)
 
-        layer_kvs: list[torch.Tensor] = []
+        prefix_kv = prefix_buffer(
+            und_seq, self.num_layers, self.num_key_value_heads, self.head_dim, self.max_text_tokens, image_tokens,
+        )
         last_layer = self.num_layers - 1
         for layer_idx, layer in enumerate(self.layers):
             und_norm = layer.input_layernorm(und_seq)
             attn = layer.self_attn
 
-            k_und = attn.to_k(und_norm).view(batch_size, seq_len, self.num_key_value_heads, self.head_dim)
-            v_und = attn.to_v(und_norm).view(batch_size, seq_len, self.num_key_value_heads, self.head_dim)
+            q_und, k_und, v_und = project_qkv(attn, und_norm, kv_only=layer_idx == last_layer)
+            k_und = k_und.view(batch_size, seq_len, self.num_key_value_heads, self.head_dim)
+            v_und = v_und.view(batch_size, seq_len, self.num_key_value_heads, self.head_dim)
             k_und = attn.norm_k(k_und)
 
             if attn.k_norm_und_for_gen is not None:
@@ -613,13 +620,14 @@ class Cosmos3TextPrefixEncoder(nn.Module):
                 k_und_for_gen = k_for_gen * cos_u + _rotate_half(k_for_gen) * sin_u
             else:
                 k_und_for_gen = k_und * cos_u + _rotate_half(k_und) * sin_u
-            layer_kvs.append(torch.stack((k_und_for_gen, v_und), dim=2))
+            prefix_kv[layer_idx, 0, ..., :seq_len, :].copy_(k_und_for_gen.movedim(2, 1))
+            prefix_kv[layer_idx, 1, ..., :seq_len, :].copy_(v_und.movedim(2, 1))
 
             if layer_idx == last_layer:
                 # Generation cross-attention consumes only layer KV pairs; final understanding hidden states are unused.
                 break
 
-            q_und = attn.to_q(und_norm).view(batch_size, seq_len, self.num_attention_heads, self.head_dim)
+            q_und = q_und.view(batch_size, seq_len, self.num_attention_heads, self.head_dim)
             q_und = attn.norm_q(q_und)
             q_und = q_und * cos_u + _rotate_half(q_und) * sin_u
             k_causal = (
@@ -648,7 +656,6 @@ class Cosmos3TextPrefixEncoder(nn.Module):
                     und_seq,
                 )
 
-        prefix_kv = torch.stack(layer_kvs, dim=2).contiguous()
         if return_mrope_offset:
             return prefix_kv, mrope_offset
         return prefix_kv
@@ -657,7 +664,7 @@ class Cosmos3TextPrefixEncoder(nn.Module):
 class Cosmos3VelocityPredictor(nn.Module):
     """Shared generation-pathway velocity predictor over cached understanding prefix KV.
 
-    Consumes cached per-layer understanding KV tensors `(B, T_max, L, 2, H_kv, D)` from
+    Consumes cached understanding KV planes `(L, 2, B, H_kv, T_text + T_image, D)` from
     `Cosmos3TextPrefixEncoder` and executes only the generation stream (`proj_in`,
     `time_embedder`, generation projections/norms/MLPs, `norm_moe_gen`, `proj_out`) with
     device-side 3D vision mRoPE keyed by `text_length` and `(image_width, image_height)`.
@@ -793,15 +800,12 @@ class Cosmos3VelocityPredictor(nn.Module):
                 f"got {tuple(latents.shape)}"
             )
 
-        expected_kv_tail = (self.num_layers, 2, self.num_key_value_heads, self.head_dim)
-        if prefix_kv.ndim != 6 or tuple(prefix_kv.shape[2:]) != expected_kv_tail:
-            raise ValueError(
-                f"expected prefix_kv (B, T, {self.num_layers}, 2, {self.num_key_value_heads}, {self.head_dim}), "
-                f"got {tuple(prefix_kv.shape)}"
-            )
-
         batch_size = x_patches.shape[0]
-        prefix_len = prefix_kv.shape[1]
+        prefix_len = self.text_seq_len
+        expected = (self.num_layers, 2, batch_size, self.num_key_value_heads,
+                    prefix_len + self.patch_tokens, self.head_dim)
+        if prefix_kv.shape != expected:
+            raise ValueError(f"expected prefix_kv {expected}, got {tuple(prefix_kv.shape)}")
         device = x_patches.device
         target_dtype = self.proj_in.weight.dtype
         time_embedder_dtype = next(self.time_embedder.parameters()).dtype
@@ -853,32 +857,21 @@ class Cosmos3VelocityPredictor(nn.Module):
 
         vision_pos_ids = torch.stack((t_coords, h_coords, w_coords), dim=0)
         cos_gen, sin_gen = self.rotary_emb(vision_pos_ids, device=device, dtype=target_dtype)
-        cos_g = cos_gen.unsqueeze(2)
-        sin_g = sin_gen.unsqueeze(2)
-
-        kv = prefix_kv if prefix_kv.dtype == target_dtype else prefix_kv.to(target_dtype)
         for layer_idx, layer in enumerate(self.layers):
             gen_norm = layer.input_layernorm_moe_gen(gen_seq)
             attn = layer.self_attn
 
-            q_gen = attn.add_q_proj(gen_norm).view(batch_size, self.patch_tokens, self.num_attention_heads, self.head_dim)
-            k_gen = attn.add_k_proj(gen_norm).view(batch_size, self.patch_tokens, self.num_key_value_heads, self.head_dim)
-            v_gen = attn.add_v_proj(gen_norm).view(batch_size, self.patch_tokens, self.num_key_value_heads, self.head_dim)
+            q_gen, k_gen, v_gen = project_qkv(attn, gen_norm, added=True)
+            q_gen = q_gen.view(batch_size, self.patch_tokens, self.num_attention_heads, self.head_dim)
+            k_gen = k_gen.view(batch_size, self.patch_tokens, self.num_key_value_heads, self.head_dim)
+            v_gen = v_gen.view(batch_size, self.patch_tokens, self.num_key_value_heads, self.head_dim)
 
-            q_gen = attn.norm_added_q(q_gen)
-            k_gen = attn.norm_added_k(k_gen)
-            q_gen = q_gen * cos_g + _rotate_half(q_gen) * sin_g
-            k_gen = k_gen * cos_g + _rotate_half(k_gen) * sin_g
-
-            k_und = kv[:, :, layer_idx, 0, :, :]
-            v_und = kv[:, :, layer_idx, 1, :, :]
-            all_k = torch.cat((k_und, k_gen), dim=1)
-            all_v = torch.cat((v_und, v_gen), dim=1)
-
+            layer_kv = prefix_kv[layer_idx]
+            q_gen = qk_rmsnorm_3d_rope_kv_stage(
+                q_gen, k_gen, v_gen, attn.norm_added_q, attn.norm_added_k, (cos_gen, sin_gen), layer_kv,
+            )
             attn_out = F.scaled_dot_product_attention(
-                q_gen.transpose(1, 2),
-                all_k.transpose(1, 2),
-                all_v.transpose(1, 2),
+                q_gen, layer_kv[0], layer_kv[1],
                 attn_mask=key_valid_mask,
                 is_causal=False,
                 enable_gqa=True,

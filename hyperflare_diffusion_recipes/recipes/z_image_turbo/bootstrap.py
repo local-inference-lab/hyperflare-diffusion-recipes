@@ -18,6 +18,7 @@ import torch
 import torch.nn as nn
 from transformers import Qwen3Model
 
+from hyperflare_diffusion_recipes.components.mxfp8 import quantize_diffusion_linears
 from hyperflare_diffusion_recipes.components.preparation import (
     DiffusionResolutionSpec,
     prepare_diffusion_frontend_and_assets,
@@ -25,6 +26,7 @@ from hyperflare_diffusion_recipes.components.preparation import (
     resolution_specs_from_canvas,
 )
 from hyperflare_diffusion_recipes.recipes.z_image_turbo.model import (
+    PackedZImageAttention,
     ZImageTurboDecoder,
     ZImageTurboDenoiser,
     ZImageTurboTextEncoder,
@@ -98,6 +100,15 @@ def prepare_from_modules(
     input_vocabulary = int(text_encoder.config.vocab_size)
 
     encode_stage = ZImageTurboTextEncoder(text_encoder)
+    groups = (transformer.layers, transformer.noise_refiner, transformer.context_refiner)
+    workspace = quantize_diffusion_linears(
+        params, encode_stage, *groups, device=torch.device("cuda", config.device), core_storage=core_storage,
+    )
+    if params.quantization == "mxfp8":
+        for group in groups:
+            for block in group:
+                if hasattr(block.attention, "to_qkv"):
+                    block.attention.set_processor(PackedZImageAttention())
     text_embed_dim = encode_stage.hidden_size
 
     def build_denoiser(patch_tokens: int, group_resolutions: tuple[tuple[int, int], ...]) -> ZImageTurboDenoiser:
@@ -152,6 +163,8 @@ def prepare_from_modules(
         retain_graphs=config.retain_graphs,
         headroom_bytes=config.headroom_bytes,
         extra_resources=(transformer, vae),
+        workspace=workspace,
+        weight_formats=(params.quantization, params.text_format),
         rebuild_weights=declare_z_image_turbo_weights(encode_stage, transformer, vae),
     )
 

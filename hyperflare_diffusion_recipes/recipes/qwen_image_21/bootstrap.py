@@ -19,6 +19,7 @@ from ignition.preparation.rebuild_manifest import WeightDeclaration, declare_wei
 import torch
 import torch.nn as nn
 
+from hyperflare_diffusion_recipes.components.mxfp8 import quantize_diffusion_linears
 from hyperflare_diffusion_recipes.components.preparation import (
     DiffusionResolutionSpec,
     prepare_diffusion_frontend_and_assets,
@@ -128,13 +129,17 @@ def prepare_from_modules(
     num_layers = len(transformer.transformer_blocks)
     num_heads = int(transformer.config.num_attention_heads)
     head_dim = int(transformer.config.attention_head_dim)
-    prompt_shape = (max_text_tokens, num_layers, 2, num_heads, head_dim)
+    prompt_shape = (num_layers, 2, 1, num_heads, max_text_tokens, head_dim)
 
     encode_stage = QwenImage21PrefixEncoder(
         text_encoder,
         transformer,
         drop_idx=resolved_drop_idx,
         max_prefix_tokens=max_text_tokens,
+    )
+    workspace = quantize_diffusion_linears(
+        params, encode_stage, transformer.transformer_blocks,
+        device=torch.device("cuda", config.device), core_storage=core_storage,
     )
     text_embed_dim = encode_stage.hidden_size
 
@@ -193,6 +198,8 @@ def prepare_from_modules(
         retain_graphs=config.retain_graphs,
         headroom_bytes=config.headroom_bytes,
         extra_resources=(transformer,),
+        workspace=workspace,
+        weight_formats=(params.quantization, params.text_format),
         prompt_shape=prompt_shape,
         rebuild_weights=declare_qwen_image_21_weights(encode_stage, transformer, vae),
     )

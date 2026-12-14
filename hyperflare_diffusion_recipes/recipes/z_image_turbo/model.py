@@ -23,6 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from diffusers.models.attention_dispatch import dispatch_attention_fn
 from diffusers.models.autoencoders import AutoencoderKL
 from diffusers.models.transformers.transformer_z_image import SEQ_MULTI_OF, ZImageTransformer2DModel
 import torch
@@ -40,6 +41,27 @@ from hyperflare_diffusion_recipes.recipes.z_image_turbo.recipe import (
     PATCH_SIZE,
     VAE_SPATIAL_COMPRESSION,
 )
+
+
+class PackedZImageAttention:
+    """Z-Image single-stream attention with one joint QKV projection."""
+
+    def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, freqs_cis=None):
+        query, key, value = (part.unflatten(-1, (attn.heads, -1)) for part in attn.to_qkv.project(hidden_states))
+        if attn.norm_q is not None:
+            query = attn.norm_q(query)
+        if attn.norm_k is not None:
+            key = attn.norm_k(key)
+        if freqs_cis is not None:
+            def rotate(x):
+                pairs = torch.view_as_complex(x.float().unflatten(-1, (-1, 2)))
+                return torch.view_as_real(pairs * freqs_cis.unsqueeze(2)).flatten(-2).to(x.dtype)
+
+            query, key = rotate(query), rotate(key)
+        if attention_mask is not None and attention_mask.ndim == 2:
+            attention_mask = attention_mask[:, None, None, :]
+        out = dispatch_attention_fn(query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False)
+        return attn.to_out[1](attn.to_out[0](out.flatten(2, 3).to(query.dtype)))
 
 
 class ZImageTurboTextEncoder(nn.Module):

@@ -9,7 +9,7 @@ declarations and CLI help load offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from typing import ClassVar
 
@@ -18,6 +18,7 @@ from ignition.parameters import (
     ParameterContext,
     ParameterGroup,
     ParameterScope,
+    RecipeParameters,
     param,
 )
 
@@ -169,6 +170,62 @@ def resolve_ignition_prompt_encoder(name: str):
     from ignition.preparation.frontend import PromptEncoder
 
     return getattr(PromptEncoder, name, name)
+
+
+def omni_prefix_costs(costs, params, *, copies, layers, heads, head_dim, stride, default_rows, default_text):
+    """Replace the fixed text-only pool estimate and account for one active SDPA buffer per branch."""
+    from ignition.components.capacity import request_capacity
+
+    patches = max(r.width * r.height for r in params.resolutions.parsed()) // stride**2
+    slots = 1 + request_capacity(params.max_concurrency)
+    planes = copies * layers * 2 * heads * head_dim * 2
+    pool_delta = slots * params.max_text_tokens - default_rows * default_text
+    scratch_tokens = params.max_text_tokens + patches
+    return replace(costs, graph_bytes=costs.graph_bytes + (pool_delta + scratch_tokens) * planes)
+
+
+def text_projection_elements(*, layers: int, hidden: int, query: int, kv: int, intermediate: int) -> int:
+    """Count the retained Q/K/V/O and gate/up/down matrices, excluding bias and normalization."""
+    return layers * hidden * (2 * (query + kv) + 3 * intermediate)
+
+
+@dataclass(frozen=True)
+class DiffusionQuantizationParameters(RecipeParameters):
+    """Independent formats for a diffusion transformer and its language encoder."""
+
+    text_elements: ClassVar[int]
+    dit_elements: ClassVar[int]
+    quantization: str = param(
+        "bf16", flag="--quantization", group="diffusion options", choices=("bf16", "mxfp8"),
+        manifest_key="quantization", dict_key="quantization", scope=ParameterScope.COMBINE,
+        repro_always=True, help="weight format for diffusion attention and feed-forward projections",
+        status_label=lambda v: f"quantization {v}",
+    )
+    text_encoder_quantization: str = param(
+        "auto", flag="--text-encoder-quantization", group="diffusion options",
+        choices=("auto", "mxfp8", "bf16"), manifest_key="text_encoder_quantization",
+        dict_key="text_encoder_quantization", scope=ParameterScope.COMBINE, repro_always=True,
+        help="language projection format (auto selects MXFP8 only with --quantization mxfp8)",
+        status_label=lambda v: f"text encoder quantization {v}",
+    )
+
+    @property
+    def text_format(self) -> str:
+        if self.text_encoder_quantization == "auto":
+            return "mxfp8" if self.quantization == "mxfp8" else "bf16"
+        return self.text_encoder_quantization
+
+    def resolve(self, args, configuration, alias, context):
+        resolved = super().resolve(args, configuration, alias, context)
+        return replace(resolved, text_encoder_quantization=resolved.text_format)
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        base = super().adjust_weights_bytes(weights_bytes, context)
+        elements = self.text_elements if self.text_format == "mxfp8" else 0
+        if self.quantization == "mxfp8":
+            elements += self.dit_elements
+        # The declared matrices tile exactly: 32 BF16 values become 32 E4M3 bytes and one scale.
+        return base - (elements // 32 * 31) // (context.world_size or 1)
 
 
 @dataclass(frozen=True)

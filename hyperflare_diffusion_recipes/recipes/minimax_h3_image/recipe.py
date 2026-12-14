@@ -14,13 +14,15 @@ from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, param
+from ignition.parameters import ParameterContext, ParameterScope, param
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
     PROMPT_ENCODER_RAW_TEXT,
+    DiffusionQuantizationParameters,
     DiffusionResolutionsParameters,
     estimate_diffusion_state_row_bytes,
+    text_projection_elements,
 )
 
 DEFAULT_RESOLUTIONS = "1024x1024,1536x1024,1024x1536,2048x2048"
@@ -53,8 +55,14 @@ _DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
 
 
 @dataclass(frozen=True)
-class MiniMaxH3ImageParameters(RecipeParameters):
+class MiniMaxH3ImageParameters(DiffusionQuantizationParameters):
     """Preparation parameters for MiniMax-H3-Image text-to-image serving."""
+
+    text_elements = text_projection_elements(
+        layers=TEXT_ENCODER_LAYER, hidden=TEXT_EMBED_DIM, query=8192, kv=1024, intermediate=25600,
+    )
+    # 50 image blocks and two text refiners. Timestep modulation stays in checkpoint precision.
+    dit_elements = 52 * 5376 * (4 * 7168 + 3 * 14336)
 
     resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
         catalog=DEFAULT_RESOLUTIONS,
@@ -164,6 +172,7 @@ RECIPE = Recipe(
     ),
     ranks=MappingProxyType(
         {
+            1: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30),
             2: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30),
             4: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30),
             8: RankCosts(state_row_bytes=_DEFAULT_STATE_ROW_BYTES, page_bytes=0, graph_bytes=4 << 30),

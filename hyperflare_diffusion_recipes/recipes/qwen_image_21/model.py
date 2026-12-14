@@ -13,7 +13,7 @@ synchronization, and cross-step transformer prefix KV caching:
   pre-norm `hidden_states[-1]`, drops the `drop_idx` leading system tokens, and
   runs `transformer.txt_in` plus all `num_layers` transformer blocks at `t = 0`
   under strictly causal self-attention to produce stacked post-RoPE prefix
-  `(K, V)` tensors of shape `(B, T, num_layers, 2, num_heads, head_dim)`.
+  `(K, V)` planes of shape `(num_layers, 2, B, num_heads, capacity, head_dim)`.
 - `QwenImage21Denoiser` (`DENOISE`): computes 3-axis target-image complex RoPE
   on device with `frame_index = effective_text_len`, runs target image tokens
   through `transformer.img_in`, all `num_layers` blocks attending over
@@ -51,6 +51,8 @@ from hyperflare_diffusion_recipes.components.flow_matching import (
     FixedSigmaSchedule,
     unit_range_rgb_to_uint8_hwc,
 )
+from hyperflare_diffusion_recipes.components.mxfp8 import fused_gated_residual, modulated_mlp, project_qkv
+from hyperflare_diffusion_recipes.components.prefix_kv import prefix_buffer, qk_rmsnorm_3d_rope_kv_stage
 from hyperflare_diffusion_recipes.recipes.qwen_image_21.recipe import (
     DEFAULT_DROP_IDX,
     DEFAULT_STEPS,
@@ -162,8 +164,7 @@ class QwenImage21PrefixEncoder(nn.Module):
     `drop_idx` leading system tokens and runs the remaining prefix through
     `transformer.txt_in` and all `num_layers` transformer blocks at `t = 0`
     under strictly causal self-attention. Returns post-RoPE prefix `(K, V)`
-    tensors of shape `(B, T, num_layers, 2, num_heads, head_dim)` with
-    positions `>= T - drop_idx` zero-padded.
+    planes in SDPA order, zero-padded beyond the trimmed text.
     """
 
     def __init__(
@@ -300,13 +301,9 @@ class QwenImage21PrefixEncoder(nn.Module):
         attention_mask: torch.Tensor | None = None,
         *,
         text_length: torch.Tensor | None = None,
+        image_tokens: int = 0,
     ) -> torch.Tensor:
-        """Encode `(B, T)` token IDs into stacked post-RoPE prefix KV states.
-
-        Returns a contiguous tensor of shape
-        `(B, T, num_layers, 2, num_heads, head_dim)` where valid causal prefix
-        entries occupy `[:, :T - drop_idx]` and trailing positions are zero.
-        """
+        """Encode the text planes, optionally reserving the image tail for direct denoising."""
         del text_length
         if input_ids.ndim != 2:
             raise ValueError(f"expected 2-D input_ids (B, T), got {tuple(input_ids.shape)}")
@@ -339,50 +336,46 @@ class QwenImage21PrefixEncoder(nn.Module):
         gate2_tanh = gate2.unsqueeze(1).tanh()
 
         prefix_rotary = self.prefix_freqs[:prefix_len]
-        kv_layers: list[torch.Tensor] = []
+        prefix_kv = prefix_buffer(
+            hidden_states, self.num_layers, self.num_heads, self.head_dim, self.max_prefix_tokens, image_tokens,
+        )
 
         for layer_idx, block in enumerate(self.transformer.transformer_blocks):
-            img_modulated = block.img_norm1(hidden_states) * (1 + scale1)
             attn = block.attn
             head_dim = attn.inner_dim // attn.heads
-            key = attn.to_k(img_modulated).unflatten(-1, (-1, head_dim))
-            value = attn.to_v(img_modulated).unflatten(-1, (-1, head_dim))
+            query, key, value = project_qkv(
+                attn, hidden_states, norm=block.img_norm1, scale=scale1, kv_only=layer_idx + 1 == self.num_layers,
+            )
+            key = key.unflatten(-1, (-1, head_dim))
+            value = value.unflatten(-1, (-1, head_dim))
             key = attn.norm_k(key).to(value.dtype)
             key = _apply_rotary_emb(key, prefix_rotary)
-            kv_layers.append(torch.stack((key, value), dim=2))
+            prefix_kv[layer_idx, 0, ..., :prefix_len, :].copy_(key.movedim(2, 1))
+            prefix_kv[layer_idx, 1, ..., :prefix_len, :].copy_(value.movedim(2, 1))
 
             # Prefix hidden states after the final block are discarded by target-only decoding.
             if layer_idx + 1 < self.num_layers:
-                query = attn.to_q(img_modulated).unflatten(-1, (-1, head_dim))
+                query = query.unflatten(-1, (-1, head_dim))
                 query = attn.norm_q(query).to(value.dtype)
                 query = _apply_rotary_emb(query, prefix_rotary)
 
                 attn_out = F.scaled_dot_product_attention(
                     query.transpose(1, 2),
-                    key.transpose(1, 2),
-                    value.transpose(1, 2),
+                    prefix_kv[layer_idx, 0, ..., :prefix_len, :],
+                    prefix_kv[layer_idx, 1, ..., :prefix_len, :],
                     attn_mask=None,
                     dropout_p=0.0,
                     is_causal=True,
                 ).transpose(1, 2)
                 attn_out = attn_out.flatten(2, 3).type_as(query)
                 attn_out = attn.to_out[1](attn.to_out[0](attn_out))
-                hidden_states = hidden_states + gate1_tanh * attn_out
-
-                img_modulated2 = block.img_norm2(hidden_states) * (1 + scale2)
-                hidden_states = hidden_states + gate2_tanh * block.img_mlp(img_modulated2)
+                hidden_states = fused_gated_residual(hidden_states, gate1_tanh, attn_out)
+                update = modulated_mlp(block.img_mlp, hidden_states, block.img_norm2, scale2)
+                hidden_states = fused_gated_residual(hidden_states, gate2_tanh, update)
                 if hidden_states.dtype == torch.float16:
                     hidden_states = hidden_states.clip(-65504, 65504)
 
-        prefix_kv = torch.stack(kv_layers, dim=2)
-        if self.drop_idx > 0:
-            pad = torch.zeros(
-                (batch_size, self.drop_idx, self.num_layers, 2, self.num_heads, self.head_dim),
-                dtype=prefix_kv.dtype,
-                device=prefix_kv.device,
-            )
-            prefix_kv = torch.cat((prefix_kv, pad), dim=1)
-        return prefix_kv.contiguous()
+        return prefix_kv
 
 
 class QwenImage21Denoiser(nn.Module):
@@ -602,20 +595,11 @@ class QwenImage21Denoiser(nn.Module):
                 f"expected packed latents (B, {self.num_image_tokens}, {self.latent_channels}), "
                 f"got {tuple(latents.shape)}"
             )
-        expected_kv_tail = (
-            self.max_text_tokens,
-            self.num_layers,
-            2,
-            self.num_heads,
-            self.head_dim,
-        )
-        if prefix_kv.ndim != 6 or tuple(prefix_kv.shape[1:]) != expected_kv_tail:
-            raise ValueError(
-                f"expected prefix_kv (B, {', '.join(map(str, expected_kv_tail))}), "
-                f"got {tuple(prefix_kv.shape)}"
-            )
-
         batch_size = latents.shape[0]
+        expected = (self.num_layers, 2, batch_size, self.num_heads,
+                    self.max_text_tokens + self.num_image_tokens, self.head_dim)
+        if prefix_kv.shape != expected:
+            raise ValueError(f"expected prefix_kv {expected}, got {tuple(prefix_kv.shape)}")
         model_dtype = self.transformer.img_in.weight.dtype
         hidden_states = self.transformer.img_in(latents.to(model_dtype))
 
@@ -680,37 +664,28 @@ class QwenImage21Denoiser(nn.Module):
                 attn_mask = None
 
         for layer_idx, block in enumerate(self.transformer.transformer_blocks):
-            img_modulated = block.img_norm1(hidden_states) * (1 + scale1)
             attn = block.attn
             head_dim = attn.inner_dim // attn.heads
-            query = attn.to_q(img_modulated).unflatten(-1, (-1, head_dim))
-            key = attn.to_k(img_modulated).unflatten(-1, (-1, head_dim))
-            value = attn.to_v(img_modulated).unflatten(-1, (-1, head_dim))
+            query, key, value = project_qkv(attn, hidden_states, norm=block.img_norm1, scale=scale1)
+            query = query.unflatten(-1, (-1, head_dim))
+            key = key.unflatten(-1, (-1, head_dim))
+            value = value.unflatten(-1, (-1, head_dim))
 
-            query = attn.norm_q(query).to(value.dtype)
-            key = attn.norm_k(key).to(value.dtype)
-            query = _apply_rotary_emb(query, target_rotary)
-            key = _apply_rotary_emb(key, target_rotary)
-
-            cached_k = prefix_kv[:, :, layer_idx, 0].to(value.dtype)
-            cached_v = prefix_kv[:, :, layer_idx, 1].to(value.dtype)
-            full_k = torch.cat((cached_k, key), dim=1)
-            full_v = torch.cat((cached_v, value), dim=1)
-
+            layer_kv = prefix_kv[layer_idx]
+            query = qk_rmsnorm_3d_rope_kv_stage(
+                query, key, value, attn.norm_q, attn.norm_k, target_rotary, layer_kv,
+            )
             attn_out = F.scaled_dot_product_attention(
-                query.transpose(1, 2),
-                full_k.transpose(1, 2),
-                full_v.transpose(1, 2),
+                query, layer_kv[0], layer_kv[1],
                 attn_mask=attn_mask,
                 dropout_p=0.0,
                 is_causal=False,
             ).transpose(1, 2)
             attn_out = attn_out.flatten(2, 3).type_as(query)
             attn_out = attn.to_out[1](attn.to_out[0](attn_out))
-            hidden_states = hidden_states + gate1_tanh * attn_out
-
-            img_modulated2 = block.img_norm2(hidden_states) * (1 + scale2)
-            hidden_states = hidden_states + gate2_tanh * block.img_mlp(img_modulated2)
+            hidden_states = fused_gated_residual(hidden_states, gate1_tanh, attn_out)
+            update = modulated_mlp(block.img_mlp, hidden_states, block.img_norm2, scale2)
+            hidden_states = fused_gated_residual(hidden_states, gate2_tanh, update)
             if hidden_states.dtype == torch.float16:
                 hidden_states = hidden_states.clip(-65504, 65504)
 

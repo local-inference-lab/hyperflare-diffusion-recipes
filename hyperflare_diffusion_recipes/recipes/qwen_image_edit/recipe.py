@@ -14,13 +14,15 @@ from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, VisionParameters, param
+from ignition.parameters import ParameterContext, ParameterScope, VisionParameters, param
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
     PROMPT_ENCODER_JINJA,
+    DiffusionQuantizationParameters,
     DiffusionResolutionsParameters,
     estimate_diffusion_state_row_bytes,
+    text_projection_elements,
 )
 
 # Output canvases (all multiples of 32; 1248x832 and 832x1248 share 4056 latent patches,
@@ -143,8 +145,14 @@ _DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
 
 
 @dataclass(frozen=True)
-class QwenImageEditParameters(RecipeParameters):
+class QwenImageEditParameters(DiffusionQuantizationParameters):
     """Preparation parameters for single-GPU Qwen-Image-Edit-2509 serving."""
+
+    text_elements = text_projection_elements(
+        layers=28, hidden=TEXT_EMBED_DIM, query=3584, kv=512, intermediate=18944,
+    )
+    # Two streams per block, each with four attention and two GELU projections.
+    dit_elements = 60 * 2 * 3072**2 * (4 + 2 * 4)
 
     resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
         catalog=DEFAULT_RESOLUTIONS,

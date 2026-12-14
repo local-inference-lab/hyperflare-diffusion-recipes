@@ -13,13 +13,15 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
-from ignition.parameters import ParameterScope, RecipeParameters, param
+from ignition.parameters import ParameterScope, param
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
     PROMPT_ENCODER_JINJA,
+    DiffusionQuantizationParameters,
     DiffusionResolutionsParameters,
     estimate_diffusion_state_row_bytes,
+    text_projection_elements,
 )
 
 DEFAULT_RESOLUTIONS = "1024x1024,1280x720,720x1280,1536x1024,1024x1536"
@@ -53,8 +55,14 @@ _DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
 
 
 @dataclass(frozen=True)
-class ZImageTurboParameters(RecipeParameters):
+class ZImageTurboParameters(DiffusionQuantizationParameters):
     """Preparation parameters for single-GPU Z-Image-Turbo text-to-image serving."""
+
+    text_elements = text_projection_elements(
+        layers=35, hidden=TEXT_EMBED_DIM, query=4096, kv=1024, intermediate=9728,
+    )
+    # 30 joint blocks, two noise refiners and two context refiners.
+    dit_elements = 34 * 3840 * (4 * 3840 + 3 * 10240)
 
     resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
         catalog=DEFAULT_RESOLUTIONS,

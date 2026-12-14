@@ -1141,8 +1141,8 @@ def test_unipc_bh2_solver_and_cfg_parity_vs_diffusers():
     uncond_ids[0, : len(uncond_tokens)] = torch.tensor(uncond_tokens, dtype=torch.long, device=device)
 
     with torch.no_grad():
-        cond_kv = encoder(cond_ids)
-        uncond_kv = encoder(uncond_ids)
+        cond_kv = encoder(cond_ids, image_tokens=denoiser.patch_tokens)
+        uncond_kv = encoder(uncond_ids, image_tokens=denoiser.patch_tokens)
         cond_len = torch.tensor([len(cond_tokens)], dtype=torch.int32, device=device)
         uncond_len = torch.tensor([len(uncond_tokens)], dtype=torch.int32, device=device)
 
@@ -1437,7 +1437,7 @@ def test_cosmos3_prefix_encoder_3d_mrope_deepstack_parity_and_mrope_offset():
         )
         eff_text = len(prefix_ids) + len(body_text) + len(suffix_ids)
         assert int(offset_t2i.item()) == eff_text
-        assert torch.equal(kv_t2i[:, :eff_text], kv_legacy[:, :eff_text])
+        assert torch.equal(kv_t2i[..., :eff_text, :], kv_legacy[..., :eff_text, :])
 
         # Non-negative vision_token_indices with feature_slot = -1 must still keep visual_mask all-False.
         vis_ignored = vis_none.clone()
@@ -1452,7 +1452,7 @@ def test_cosmos3_prefix_encoder_3d_mrope_deepstack_parity_and_mrope_offset():
             return_mrope_offset=True,
         )
         assert int(offset_ignored.item()) == eff_text
-        assert torch.equal(kv_ignored[:, :eff_text], kv_legacy[:, :eff_text])
+        assert torch.equal(kv_ignored[..., :eff_text, :], kv_legacy[..., :eff_text, :])
 
         # 2. Image+text path: 2 text tokens + 6 image tokens (2x3 grid) + 2 text tokens -> body_len=10, next_body=7.
         feature_slot.fill_(0)
@@ -1481,6 +1481,7 @@ def test_cosmos3_prefix_encoder_3d_mrope_deepstack_parity_and_mrope_offset():
 
         kv_mm, offset_mm = encoder(
             ids_mm,
+            image_tokens=8,
             text_length=len_mm,
             positions=pos_mm,
             vision_token_indices=vis_mm,
@@ -1519,7 +1520,8 @@ def test_cosmos3_prefix_encoder_3d_mrope_deepstack_parity_and_mrope_offset():
             packed_visual=packed_ref,
             deepstack_layers=3,
         )
-        max_diff = (kv_mm[:, :eff_mm].float() - ref_kv.float()).abs().max().item()
+        actual = kv_mm[..., :eff_mm, :].permute(2, 4, 0, 1, 3, 5)
+        max_diff = (actual.float() - ref_kv.float()).abs().max().item()
         assert max_diff < 1e-3, f"3-D mRoPE + deepstack prefix KV max_abs_diff={max_diff:.6e}"
 
         # 3. Verify Cosmos3VelocityPredictor uses explicit mrope_offset while masking attention by text_length.
@@ -1527,7 +1529,7 @@ def test_cosmos3_prefix_encoder_3d_mrope_deepstack_parity_and_mrope_offset():
             transformer,
             width=32,
             height=16,
-            text_seq_len=kv_mm.shape[1],
+            text_seq_len=encoder.max_text_tokens,
             vae_spatial_compression=4,
         ).to(device).eval()
         latents = torch.randn((1, 8, 16), dtype=torch.float32, device=device)
@@ -2102,8 +2104,8 @@ def test_cosmos3_super_on_device_uncond_derivation_matches_eager_qwen3vl(tmp_pat
                 assert int(ref_uncond_offset.item()) == expected_mrope_u
                 assert int(diff_arena.slot_view(1, "uncond_text_length").item()) == expected_eff_u
                 assert int(diff_arena.slot_view(1, "uncond_mrope_offset").item()) == expected_mrope_u
-                actual_uncond_kv = diff_arena.slot_view(1, "uncond_prompt_embeds")[:expected_eff_u]
-                assert torch.equal(actual_uncond_kv, ref_uncond_kv[0, :expected_eff_u])
+                actual_uncond_kv = diff_arena.slot_view(1, "uncond_prompt_embeds")[..., :expected_eff_u, :]
+                assert torch.equal(actual_uncond_kv, ref_uncond_kv[..., :expected_eff_u, :])
 
             # 3. Verify T2I (vision_feature_slot = -1) derives exact empty_neg_body_ids + bitwise identical prefix KV.
             t2i_ids = tok.encode("<|im_start|>user\na red fox<|im_end|>\n<|im_start|>assistant\n", add_special_tokens=False).ids
@@ -2150,8 +2152,8 @@ def test_cosmos3_super_on_device_uncond_derivation_matches_eager_qwen3vl(tmp_pat
             assert int(diff_arena.slot_view(1, "uncond_text_length").item()) == expected_empty_eff
             assert int(diff_arena.slot_view(1, "uncond_mrope_offset").item()) == expected_empty_eff
             assert torch.equal(
-                diff_arena.slot_view(1, "uncond_prompt_embeds")[:expected_empty_eff],
-                ref_empty_kv[0, :expected_empty_eff],
+                diff_arena.slot_view(1, "uncond_prompt_embeds")[..., :expected_empty_eff, :],
+                ref_empty_kv[..., :expected_empty_eff, :],
             )
             assert vision_end_id == tok.token_to_id("<|vision_end|>")
     finally:

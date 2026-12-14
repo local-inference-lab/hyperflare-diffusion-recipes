@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 import io
 import json
 import os
@@ -431,9 +432,8 @@ def test_recipe_declaration_parameters_and_planning():
     ]
     assert all(r.width % CANVAS_MULTIPLE == 0 and r.height % CANVAS_MULTIPLE == 0 for r in parsed_res)
 
-    # State row budget: 128 MiB prefix KV cache + 1 MiB latents + aligned scalars.
-    row_bytes = RECIPE.ranks[1].state_row_bytes
-    assert (128 << 20) < row_bytes < (130 << 20)
+    # Only the latents depend on image resolution in each persistent row.
+    assert RECIPE.ranks[1].state_row_bytes == 64 * 32 * 256 * 128 * 2 + (1 << 20) + 3 * 256
 
     # Reject non-32-aligned resolutions and invalid prompt_encoder.
     bad_res = QwenImage21Parameters(
@@ -462,6 +462,20 @@ def test_recipe_declaration_parameters_and_planning():
     assert (fitted.pages, fitted.snapshots, fitted.demand_pages, fitted.minimum_pages) == (0, 0, 0, 0)
     planned = plan(RECIPE, turbo, (gpu,), selected=(0,))
     assert (planned.pages, planned.snapshots) == (0, 0)
+
+
+@pytest.mark.parametrize("side,text", [(1024, 256), (2048, 512)])
+def test_qwen_prefix_plan_charges_image_kv_only_once(side, text):
+    params = replace(
+        RECIPE.parameters, max_text_tokens=text,
+        resolutions=replace(RECIPE.parameters.resolutions, catalog=f"{side}x{side}"),
+    )
+    base = RECIPE.ranks[1]
+    costs = params.adjust_rank_costs(base, ParameterContext(recipe=RECIPE, root=params))
+    patches = (side // 16) ** 2
+    kv_bytes = 32 * 2 * 32 * 128 * 2
+    assert costs.state_row_bytes == text * kv_bytes + patches * 64 * 4 + 3 * 256
+    assert costs.graph_bytes - base.graph_bytes == (text + patches) * kv_bytes
 
 
 @pytest.mark.skipif(TURBO_SNAPSHOT is None, reason="cached Qwen-Image-2.1-Turbo snapshot required")
@@ -626,7 +640,9 @@ def test_stages_match_upstream_qwen_image_21_pipeline_with_kv_cache(
     raw_ids = hf_tok.encode(rendered, add_special_tokens=False)
     assert len(raw_ids) <= bucket_len
 
-    init_latents_f32 = philox_normal((1, 32, 4), seed=123, dtype=torch.float32, device=device)
+    # The pipeline casts initial noise to the prompt dtype before its first Euler update.
+    # Start both trajectories from identical values while keeping recipe state in FP32.
+    initial = philox_normal((1, 32, 4), seed=123, dtype=torch.float32, device=device).to(dtype)
 
     with torch.no_grad():
         # 1. Verify pre-norm Qwen3-VL hidden states match pipeline._get_qwen_prompt_embeds exactly.
@@ -641,7 +657,7 @@ def test_stages_match_upstream_qwen_image_21_pipeline_with_kv_cache(
         )
 
         # 2. Verify extracted prefix KV cache matches transformer kv_cache_mode="extract".
-        ours_prefix_kv = encoder(padded_ids)
+        ours_prefix_kv = encoder(padded_ids, image_tokens=denoiser.num_image_tokens)
         eff_len = len(raw_ids) - drop_idx
         ref_cache = QwenImage21KVCache(len(transformer.transformer_blocks))
         ref_img_mask = torch.cat(
@@ -652,7 +668,7 @@ def test_stages_match_upstream_qwen_image_21_pipeline_with_kv_cache(
             dim=1,
         )
         _ = transformer(
-            hidden_states=init_latents_f32.to(dtype),
+            hidden_states=initial,
             timestep=torch.tensor([1.0], dtype=dtype, device=device),
             encoder_hidden_states=ref_prompt_embeds,
             img_shapes=[[(1, 4, 8)]],
@@ -664,8 +680,8 @@ def test_stages_match_upstream_qwen_image_21_pipeline_with_kv_cache(
         kv_max_diff = 0.0
         for layer_idx in range(len(transformer.transformer_blocks)):
             ref_k, ref_v = ref_cache.get_layer(layer_idx).get()
-            our_k = ours_prefix_kv[:, :eff_len, layer_idx, 0]
-            our_v = ours_prefix_kv[:, :eff_len, layer_idx, 1]
+            our_k = ours_prefix_kv[layer_idx, 0, ..., :eff_len, :].movedim(1, 2)
+            our_v = ours_prefix_kv[layer_idx, 1, ..., :eff_len, :].movedim(1, 2)
             kv_max_diff = max(
                 kv_max_diff,
                 (our_k - ref_k).abs().max().item(),
@@ -681,13 +697,13 @@ def test_stages_match_upstream_qwen_image_21_pipeline_with_kv_cache(
             height=height,
             width=width,
             num_inference_steps=steps,
-            latents=init_latents_f32.to(dtype).clone(),
+            latents=initial.clone(),
             output_type="latent",
             use_kv_cache=True,
             return_dict=False,
         )[0]
 
-        latents_ours = init_latents_f32.clone()
+        latents_ours = initial.float()
         text_len_t = torch.tensor([len(raw_ids)], dtype=torch.int32, device=device)
         img_w_t = torch.tensor([width], dtype=torch.int32, device=device)
         img_h_t = torch.tensor([height], dtype=torch.int32, device=device)
@@ -712,7 +728,7 @@ def test_stages_match_upstream_qwen_image_21_pipeline_with_kv_cache(
             height=height,
             width=width,
             num_inference_steps=steps,
-            latents=init_latents_f32.to(dtype).clone(),
+            latents=initial.clone(),
             output_type="np",
             use_kv_cache=True,
             return_dict=False,

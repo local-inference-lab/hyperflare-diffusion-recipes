@@ -56,9 +56,9 @@ from hyperflare_diffusion_recipes.components.preparation import (
 from hyperflare_diffusion_recipes.parameters import DiffusionResolutionsParameters, PROMPT_ENCODER_JINJA
 from hyperflare_diffusion_recipes.recipes.cosmos3_t2i.bootstrap import (
     PreparationConfig,
+    _load_packed_groups,
     annotate_qwen3_chat_template,
     extract_cosmos3_diffusion_splice_ids,
-    is_cosmos3_quantized_linear_name,
     load_cosmos3_chat_template,
     load_cosmos3_transformer_streaming,
     prepare as prepare_from_snapshot,
@@ -279,9 +279,13 @@ def _eager_understanding_logits(transformer: Cosmos3OmniTransformer, input_ids_1
     for layer in transformer.layers:
         normed = layer.input_layernorm(hidden)
         attn = layer.self_attn
-        q = attn.norm_q(attn.to_q(normed).view(1, seq_len, num_heads, head_dim))
-        k = attn.norm_k(attn.to_k(normed).view(1, seq_len, num_kv_heads, head_dim))
-        v = attn.to_v(normed).view(1, seq_len, num_kv_heads, head_dim)
+        if hasattr(attn, "to_qkv"):
+            q, k, v = attn.to_qkv(normed).split((num_heads * head_dim, num_kv_heads * head_dim, num_kv_heads * head_dim), -1)
+        else:
+            q, k, v = attn.to_q(normed), attn.to_k(normed), attn.to_v(normed)
+        q = attn.norm_q(q.view(1, seq_len, num_heads, head_dim))
+        k = attn.norm_k(k.view(1, seq_len, num_kv_heads, head_dim))
+        v = v.view(1, seq_len, num_kv_heads, head_dim)
         q = q * cos + rotate_half(q) * sin
         k = k * cos + rotate_half(k) * sin
         out = F.scaled_dot_product_attention(
@@ -751,15 +755,10 @@ def test_split_prefix_kv_encode_and_denoise_match_upstream_transformer(dtype: to
     padded_ids[0, text_len:] = 42
 
     with torch.no_grad():
-        encoded_bucket = encoder(padded_ids)
-        assert encoded_bucket.shape == (1, bucket_len, 2, 2, 2, 64)
-        pad_tail = torch.full(
-            (1, max_text_tokens - bucket_len, *encoded_bucket.shape[2:]),
-            fill_value=99.0,
-            dtype=encoded_bucket.dtype,
-            device=device,
-        )
-        prefix_kv = torch.cat((encoded_bucket, pad_tail), dim=1)
+        prefix_kv = encoder(padded_ids, image_tokens=denoiser.patch_tokens)
+        assert prefix_kv.shape == (2, 2, 1, 2, max_text_tokens + denoiser.patch_tokens, 64)
+        assert not prefix_kv[..., bucket_len:, :].count_nonzero()
+        prefix_kv[..., bucket_len:, :].fill_(99)
         text_len_t = torch.tensor([text_len], dtype=torch.int32, device=device)
 
         for width, height in ((32, 16), (16, 32)):
@@ -791,6 +790,62 @@ def test_split_prefix_kv_encode_and_denoise_match_upstream_transformer(dtype: to
                 assert max_diff < tol, (
                     f"dtype={dtype} canvas={width}x{height} step={step_idx}: max_abs_diff={max_diff:.6e} >= {tol}"
                 )
+
+
+def test_cpu_streaming_packs_siblings_split_across_shards(tmp_path):
+    cfg = _tiny_cosmos3_config(num_hidden_layers=1)
+    cfg["attention_bias"] = True
+    source = Cosmos3OmniTransformer(**cfg).bfloat16()
+    state = source.state_dict()
+    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    for parity in range(2):
+        save_file({k: v for i, (k, v) in enumerate(state.items()) if i % 2 == parity},
+                  str(tmp_path / f"shard-{parity}.safetensors"))
+    packed = load_cosmos3_transformer_streaming(
+        tmp_path, device="cpu", quantization="mxfp8", workspace_pool=MXFP8WorkspacePool("cpu", initial_bytes=256),
+    )
+    attn = packed.layers[0].self_attn
+    original = source.layers[0].self_attn
+    assert torch.equal(attn.to_qkv.bias, torch.cat([original.to_q.bias, original.to_k.bias, original.to_v.bias]))
+    assert attn.to_added_qkv.widths == (256, 128, 128)
+    assert isinstance(packed.layers[0].mlp.gate_up, MXFP8Linear)
+    assert isinstance(packed.layers[0].mlp_moe_gen.down_proj, MXFP8Linear)
+    assert torch.equal(packed.embed_tokens.weight, source.embed_tokens.weight)
+
+
+def test_cpu_streaming_leaves_unaligned_groups_for_shard_materialization(tmp_path):
+    # Q has 96 rows, but K and V have 48. Both MLPs have an unaligned intermediate width.
+    cfg = _tiny_cosmos3_config(num_hidden_layers=1, head_dim=24, intermediate_size=144)
+    cfg["attention_bias"] = True
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(19)
+        source = Cosmos3OmniTransformer(**cfg)
+    state = source.state_dict()
+    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    shards = [tmp_path / f"{name}.safetensors" for name in ("weights", "biases")]
+    for biases, path in enumerate(shards):
+        save_file({k: v for k, v in state.items() if k.endswith(".bias") == bool(biases)}, str(path))
+
+    pool = MXFP8WorkspacePool("cpu", initial_bytes=256)
+    with torch.device("meta"):
+        skeleton = Cosmos3OmniTransformer(**cfg)
+    assert not _load_packed_groups(skeleton, shards, pool)
+    assert all(param.is_meta for param in skeleton.layers[0].parameters())
+
+    loaded = load_cosmos3_transformer_streaming(tmp_path, device="cpu", quantization="mxfp8", workspace_pool=pool)
+    layer = loaded.layers[0]
+    assert isinstance(layer.self_attn.to_q, MXFP8Linear)
+    assert torch.equal(layer.self_attn.to_q.bias, source.layers[0].self_attn.to_q.bias.bfloat16())
+    for path in (
+        "self_attn.to_k", "self_attn.to_v", "self_attn.add_k_proj", "self_attn.add_v_proj",
+        "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+        "mlp_moe_gen.gate_proj", "mlp_moe_gen.up_proj", "mlp_moe_gen.down_proj",
+    ):
+        linear = layer.get_submodule(path)
+        assert isinstance(linear, torch.nn.Linear)
+        for name, param in linear.named_parameters():
+            assert param.device.type == "cpu" and param.dtype == torch.bfloat16
+            assert torch.equal(param, state[f"layers.0.{path}.{name}"].bfloat16())
 
 
 def test_prefix_encoder_in_graph_splicing_matches_unsplit_transformer_exact():
@@ -829,7 +884,7 @@ def test_prefix_encoder_in_graph_splicing_matches_unsplit_transformer_exact():
 
         actual_kv = spliced_encoder(body_padded, text_length=body_len)
         expected_kv = plain_encoder(ref_padded)
-        max_diff = (actual_kv[:, : len(full_tokens)].float() - expected_kv[:, : len(full_tokens)].float()).abs().max().item()
+        max_diff = (actual_kv[..., :len(full_tokens), :].float() - expected_kv[..., :len(full_tokens), :].float()).abs().max().item()
         assert max_diff == 0.0, f"expected bit-exact spliced prefix KV, got max_abs_diff={max_diff:.6e}"
 
         # Truncation near max_text_tokens always preserves the trailing suffix tokens.
@@ -1115,14 +1170,18 @@ def test_streaming_safetensors_loader_bf16_and_mxfp8(tmp_path: Path):
     assert next(bf16_loaded.time_embedder.parameters()).dtype == torch.float32
     assert bf16_loaded.rotary_emb.inv_freq.dtype == torch.float32
 
-    # 2. MXFP8 streaming load: all 14 linears per layer quantized; lm_head, proj_in, proj_out stay BF16.
+    # Each pathway stores four packed projections covering seven source matrices.
     ws_pool = MXFP8WorkspacePool(device, initial_bytes=4 << 20)
     mxfp8_loaded = load_cosmos3_transformer_streaming(
         tx_dir, device=device, dtype=torch.bfloat16, quantization="mxfp8", workspace_pool=ws_pool
     )
     mxfp8_names = [name for name, mod in mxfp8_loaded.named_modules() if isinstance(mod, MXFP8Linear)]
-    assert len(mxfp8_names) == cfg["num_hidden_layers"] * 14
-    assert all(is_cosmos3_quantized_linear_name(name) for name in mxfp8_names)
+    assert set(mxfp8_names) == {
+        f"layers.{i}.{name}" for i in range(cfg["num_hidden_layers"]) for name in (
+            "self_attn.to_qkv", "self_attn.to_added_qkv", "self_attn.to_out", "self_attn.to_add_out",
+            "mlp.gate_up", "mlp.down_proj", "mlp_moe_gen.gate_up", "mlp_moe_gen.down_proj",
+        )
+    }
     assert isinstance(mxfp8_loaded.lm_head, torch.nn.Linear)
     assert mxfp8_loaded.lm_head.weight.dtype == torch.bfloat16
     assert isinstance(mxfp8_loaded.proj_in, torch.nn.Linear)
@@ -1145,9 +1204,9 @@ def test_streaming_safetensors_loader_bf16_and_mxfp8(tmp_path: Path):
         assert text_cos > 0.98, f"unexpectedly low MXFP8 text logits cosine similarity: {text_cos:.4f}"
 
         # Verify diffusion prefix KV and velocity match.
-        ref_kv = Cosmos3TextPrefixEncoder(ref_gpu, max_text_tokens=16).to(device).eval()(ids)
-        bf16_kv = Cosmos3TextPrefixEncoder(bf16_loaded, max_text_tokens=16).to(device).eval()(ids)
-        mxfp8_kv = Cosmos3TextPrefixEncoder(mxfp8_loaded, max_text_tokens=16).to(device).eval()(ids)
+        ref_kv = Cosmos3TextPrefixEncoder(ref_gpu, max_text_tokens=16).to(device).eval()(ids, image_tokens=8)
+        bf16_kv = Cosmos3TextPrefixEncoder(bf16_loaded, max_text_tokens=16).to(device).eval()(ids, image_tokens=8)
+        mxfp8_kv = Cosmos3TextPrefixEncoder(mxfp8_loaded, max_text_tokens=16).to(device).eval()(ids, image_tokens=8)
         assert torch.equal(bf16_kv, ref_kv)
 
         ref_den = Cosmos3DistilledDenoiser(ref_gpu, width=32, height=16, text_seq_len=16, vae_spatial_compression=4).to(device).eval()
@@ -1426,7 +1485,7 @@ def test_cosmos3_omni_mxfp8_graph_capture_and_interleaved_replay(tmp_path: Path)
         )
         assert not torch.equal(rgb_slot0_a, rgb_other_seed)
 
-        # 4. Resume text DECODE step 2 on slot 0 after interleaved diffusion — zero state corruption!
+        # Resume text decode on slot 0 after interleaved diffusion without changing its state.
         bufs["live_rows"].fill_(1)
         bufs["row_slot_ids"].fill_(-1)
         bufs["row_slot_ids"][0] = 0
@@ -2187,3 +2246,51 @@ def test_cosmos3_omni_mxfp8_native_flare_serve(tmp_path: Path):
         f"flare run did not exit cleanly on SIGTERM (code {server_proc.returncode})\n"
         f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     )
+
+
+def test_estimate_decode_weight_bytes_handles_packed_qkv_and_gate_up():
+    import torch.nn as nn
+    from hyperflare_diffusion_recipes.components.mxfp8 import MXFP8WorkspacePool, pack_mxfp8_gate_up, pack_mxfp8_qkv
+    from hyperflare_diffusion_recipes.recipes.cosmos3_t2i.bootstrap import _estimate_decode_weight_bytes
+
+    class _Attn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.to_q = nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
+            self.to_k = nn.Linear(256, 128, bias=False, dtype=torch.bfloat16)
+            self.to_v = nn.Linear(256, 128, bias=False, dtype=torch.bfloat16)
+            self.norm_q = nn.RMSNorm(128, dtype=torch.bfloat16)
+            self.norm_k = nn.RMSNorm(128, dtype=torch.bfloat16)
+            self.to_out = nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
+
+    class _Mlp(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(256, 512, bias=False, dtype=torch.bfloat16)
+            self.up_proj = nn.Linear(256, 512, bias=False, dtype=torch.bfloat16)
+            self.down_proj = nn.Linear(512, 256, bias=False, dtype=torch.bfloat16)
+
+    class _Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(256, dtype=torch.bfloat16)
+            self.self_attn = _Attn()
+            self.post_attention_layernorm = nn.RMSNorm(256, dtype=torch.bfloat16)
+            self.mlp = _Mlp()
+
+    class _Transformer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([_Layer()])
+            self.norm = nn.RMSNorm(256, dtype=torch.bfloat16)
+            self.lm_head = nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
+
+    model = _Transformer()
+    unpacked_bytes = _estimate_decode_weight_bytes(model)
+    pool = MXFP8WorkspacePool(device=torch.device("cpu"))
+    pack_mxfp8_qkv(model.layers[0].self_attn, pool)
+    pack_mxfp8_gate_up(model.layers[0].mlp, ("gate_proj", "up_proj", "down_proj"), pool)
+    assert hasattr(model.layers[0].self_attn, "to_qkv")
+    assert not hasattr(model.layers[0].self_attn, "to_q")
+    packed_bytes = _estimate_decode_weight_bytes(model)
+    assert 0 < packed_bytes < unpacked_bytes

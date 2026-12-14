@@ -22,6 +22,7 @@ from hyperflare_diffusion_recipes.parameters import (
     STATE_ROW_ALIGNMENT,
     DiffusionResolutionsParameters,
     align_up,
+    omni_prefix_costs,
 )
 
 DEFAULT_RESOLUTIONS = "1024x1024,1280x768,768x1280,768x768"
@@ -154,6 +155,13 @@ class Cosmos3T2IParameters(RecipeParameters):
         dict_key="prompt_encoder",
         scope=ParameterScope.COMBINE,
     )
+
+    def adjust_rank_costs(self, costs, context: ParameterContext):
+        return omni_prefix_costs(
+            super().adjust_rank_costs(costs, context), self, copies=1, layers=NUM_HIDDEN_LAYERS,
+            heads=NUM_KV_HEADS, head_dim=HEAD_DIM, stride=VAE_SPATIAL_COMPRESSION * LATENT_PATCH_SIZE,
+            default_rows=5, default_text=DEFAULT_MAX_TEXT_TOKENS,
+        )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)

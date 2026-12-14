@@ -87,6 +87,7 @@ from hyperflare_diffusion_recipes.components.omni_text import (
     page_bytes,
 )
 from hyperflare_diffusion_recipes.components.philox import PhiloxGaussianNoise
+from hyperflare_diffusion_recipes.components.prefix_kv import gather_prefix, scatter_prefix
 from hyperflare_diffusion_recipes.components.preparation import (
     STATUS_ERROR,
     STATUS_RUNNING,
@@ -140,9 +141,11 @@ from hyperflare_diffusion_recipes.recipes.cosmos3_t2i.bootstrap import (
     annotate_qwen3_chat_template,
     declare_cosmos3_weights,
     extract_cosmos3_diffusion_splice_ids,
-    is_cosmos3_quantized_linear_name,
+    is_cosmos3_quantized_linear,
+    declare_cosmos3_projections,
     load_cosmos3_chat_template,
     load_cosmos3_transformer_streaming,
+    pack_cosmos3_layer,
 )
 
 _SUPER_DIFFUSION_ENCODE_INPUTS: tuple[str, ...] = (
@@ -305,7 +308,6 @@ class _SuperDiffusionEncodeForward(nn.Module):
         buffers: _SuperDiffusionBuffers,
         *,
         token_capacity: int,
-        max_text_tokens: int,
         prompt_dtype: torch.dtype,
         empty_negative_body_ids: Sequence[int],
         vision_end_id: int,
@@ -317,7 +319,6 @@ class _SuperDiffusionEncodeForward(nn.Module):
         self.encoder = encoder
         self.diff_buffers = buffers
         self.token_capacity = int(token_capacity)
-        self.max_text_tokens = int(max_text_tokens)
         self.prompt_dtype = prompt_dtype
         self.vision_state = vision_state
         self.deepstack_layers = int(deepstack_layers)
@@ -453,13 +454,7 @@ class _SuperDiffusionEncodeForward(nn.Module):
             raw_length, token_capacity=self.token_capacity
         ).reshape(1, 1)
         mrope_offset = mrope_offset.to(dtype=torch.int32).reshape(1, 1)
-        if encoded.shape[1] < self.max_text_tokens:
-            pad_len = self.max_text_tokens - encoded.shape[1]
-            pad = torch.zeros((1, pad_len, *encoded.shape[2:]), dtype=self.prompt_dtype, device=encoded.device)
-            prompt_embeds = torch.cat((encoded, pad), dim=1).contiguous()
-        else:
-            prompt_embeds = encoded[:, : self.max_text_tokens].contiguous()
-        return prompt_embeds, effective_length, mrope_offset
+        return encoded, effective_length, mrope_offset
 
     def forward(self) -> None:
         state_rows, _, active_i32 = _resolve_active_diffusion_rows(
@@ -516,9 +511,9 @@ class _SuperDiffusionEncodeForward(nn.Module):
         write_active = active_i32 * vision_valid.to(torch.int32)
 
         arena = self.diff_buffers.arena
-        arena.scatter_region("prompt_embeds", cond_embeds, state_rows, write_active, allow_zero=False)
+        scatter_prefix(arena, "prompt_embeds", state_rows, write_active, cond_embeds)
         arena.scatter_region("text_length", cond_eff_len, state_rows, write_active, allow_zero=False)
-        arena.scatter_region("uncond_prompt_embeds", uncond_embeds, state_rows, write_active, allow_zero=False)
+        scatter_prefix(arena, "uncond_prompt_embeds", state_rows, write_active, uncond_embeds)
         arena.scatter_region("uncond_text_length", uncond_eff_len, state_rows, write_active, allow_zero=False)
         arena.scatter_region("cond_mrope_offset", cond_mrope_offset, state_rows, write_active, allow_zero=False)
         arena.scatter_region("uncond_mrope_offset", uncond_mrope_offset, state_rows, write_active, allow_zero=False)
@@ -552,15 +547,12 @@ class _SuperDiffusionDenoiseForward(nn.Module):
         *,
         patch_tokens: int,
         patch_dim: int,
-        prompt_dtype: torch.dtype,
     ) -> None:
         super().__init__()
         self.denoiser = denoiser
         self.diff_buffers = buffers
         self.patch_tokens = int(patch_tokens)
         self.patch_dim = int(patch_dim)
-        self.prompt_shape = buffers.arena.layout.region("prompt_embeds").shape
-        self.prompt_dtype = prompt_dtype
         device = buffers.frame_index.device
         self.noise = PhiloxGaussianNoise((1, self.patch_tokens, self.patch_dim), dtype=torch.float32).to(device)
         self.register_buffer("row_indices", torch.arange(1, dtype=torch.int64, device=device), persistent=False)
@@ -575,8 +567,9 @@ class _SuperDiffusionDenoiseForward(nn.Module):
         )
 
         arena = self.diff_buffers.arena
-        cond_embeds = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
-        uncond_embeds = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
+        text_tokens = self.denoiser.text_seq_len
+        cond_embeds = gather_prefix(arena, "prompt_embeds", safe_state_rows, text_tokens, self.patch_tokens)
+        uncond_embeds = gather_prefix(arena, "uncond_prompt_embeds", safe_state_rows, text_tokens, self.patch_tokens)
         cond_len = torch.empty((1, 1), dtype=torch.int32, device=device)
         uncond_len = torch.empty((1, 1), dtype=torch.int32, device=device)
         cond_mrope_offset = torch.empty((1, 1), dtype=torch.int32, device=device)
@@ -586,9 +579,7 @@ class _SuperDiffusionDenoiseForward(nn.Module):
         stored_m0 = torch.empty((1, self.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
         stored_m1 = torch.empty((1, self.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
 
-        arena.gather_region("prompt_embeds", safe_state_rows, cond_embeds)
         arena.gather_region("text_length", safe_state_rows, cond_len)
-        arena.gather_region("uncond_prompt_embeds", safe_state_rows, uncond_embeds)
         arena.gather_region("uncond_text_length", safe_state_rows, uncond_len)
         arena.gather_region("cond_mrope_offset", safe_state_rows, cond_mrope_offset)
         arena.gather_region("uncond_mrope_offset", safe_state_rows, uncond_mrope_offset)
@@ -841,15 +832,14 @@ def prepare_from_modules(
                 initial_bytes=initial_bytes,
                 core_storage=core_storage,
             )
+            for layer in transformer.layers:
+                pack_cosmos3_layer(layer, workspace_pool)
             quantize_module_linears_to_mxfp8(
                 transformer,
                 workspace_pool=workspace_pool,
-                predicate=lambda name, _mod: is_cosmos3_quantized_linear_name(name),
+                predicate=is_cosmos3_quantized_linear,
                 core_storage=core_storage,
             )
-        initial_ws_ptr = workspace_pool.buffer.untyped_storage().data_ptr()
-    else:
-        initial_ws_ptr = None
 
     if core_storage is not None:
         _move_module_persistent(transformer, device=torch_device, core_storage=core_storage, skip_resident=True)
@@ -941,7 +931,7 @@ def prepare_from_modules(
     completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + 1), device=torch_device)
 
     # 2. Allocate fixed-size CFG + UniPC-BH2 diffusion arena and input buffers.
-    prompt_shape = (max_text_tokens, num_layers, 2, num_kv_heads, head_dim)
+    prompt_shape = (num_layers, 2, 1, num_kv_heads, max_text_tokens, head_dim)
     latent_shape = (max_patch_tokens, patch_dim)
     diff_layout = DiffusionStateLayout.from_diffusion_specs(
         prompt_shape=prompt_shape,
@@ -1211,7 +1201,6 @@ def prepare_from_modules(
             encode_stage,
             diff_buffers,
             token_capacity=bucket,
-            max_text_tokens=max_text_tokens,
             prompt_dtype=config.dtype,
             empty_negative_body_ids=empty_neg_body_ids,
             vision_end_id=vision_end_id,
@@ -1235,7 +1224,6 @@ def prepare_from_modules(
             diff_buffers,
             patch_tokens=patch_tokens,
             patch_dim=patch_dim,
-            prompt_dtype=config.dtype,
         )
         signatures[name] = GraphSignature(
             kind="diffusion_denoise",
@@ -1270,9 +1258,13 @@ def prepare_from_modules(
             )
         ]
 
-    # 5. Tune b12x paged attention plans, release preparation scratch, and capture all graphs.
+    # Tune both CFG branches and shared text projections with paged attention.
+    if workspace_pool is not None:
+        declare_cosmos3_projections(session, arena, encode_stage, text_decoders, resolved_diff_buckets, denoise_modules)
     tuning = session.tune(show_progress=False)
     arena.release_preparation()
+    if workspace_pool is not None:
+        initial_ws_ptr = workspace_pool.buffer.untyped_storage().data_ptr()
 
     all_buffers: dict[str, torch.Tensor] = dict(
         text_inputs.buffers(),

@@ -64,6 +64,7 @@ import torch
 import torch.nn as nn
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 
+from hyperflare_diffusion_recipes.components.mxfp8 import MXFP8Linear, quantize_diffusion_linears
 from hyperflare_diffusion_recipes.components.philox import PhiloxGaussianNoise
 from hyperflare_diffusion_recipes.components.preparation import (
     COMPLETION_RECORD_FIELDS,
@@ -219,6 +220,8 @@ def _move_module_persistent(
 ) -> None:
     """Materialize every parameter and buffer of `module` onto `device` (persistent when exporting)."""
     for sub in module.modules():
+        if isinstance(sub, MXFP8Linear):
+            continue  # The packed planes and bias are already resident.
         for name, param in list(sub._parameters.items()):
             if param is None:
                 continue
@@ -739,6 +742,7 @@ def _qwen_edit_identity(
     default_steps: int,
     encoder_seq_len: int,
     drop_idx: int,
+    weight_formats: tuple[str, str],
 ) -> str:
     payload = json.dumps(
         {
@@ -749,6 +753,7 @@ def _qwen_edit_identity(
             "default_steps": int(default_steps),
             "encoder_seq_len": int(encoder_seq_len),
             "drop_idx": int(drop_idx),
+            "weight_formats": weight_formats,
             "contract": "qwen-image-edit-2509.v1",
         },
         sort_keys=True,
@@ -820,6 +825,9 @@ def prepare_from_modules(
     max_ref_tokens = max(max((h // PATCH_STRIDE) * (w // PATCH_STRIDE) for w, h in vae_canvases), max(r.patch_tokens for r in resolutions))
     max_vit_tokens = int(vit_patch_capacity) // VISION_PATCHES_PER_FEATURE
 
+    workspace = quantize_diffusion_linears(
+        params, language_model, transformer.transformer_blocks, device=torch_device, core_storage=core_storage,
+    )
     # Materialize weights onto target CUDA device (persistent storage during export).
     _move_module_persistent(visual, device=torch_device, core_storage=core_storage)
     _move_module_persistent(language_model, device=torch_device, core_storage=core_storage)
@@ -1135,13 +1143,16 @@ def prepare_from_modules(
 
     effective_retain = bool(config.retain_graphs or core_storage is not None)
     with torch.no_grad(), torch.cuda.device(torch_device):
+        stream.wait_stream(torch.cuda.current_stream(torch_device))
+        with torch.cuda.stream(stream):
+            for name, forward_mod in forwards.items():
+                _seed_for_graph(name)
+                forward_mod()
+                forward_mod()
+        stream.synchronize()
         for name, forward_mod in forwards.items():
-            _seed_for_graph(name)
             with torch.cuda.stream(stream):
-                forward_mod()
-                forward_mod()
-            stream.synchronize()
-
+                _seed_for_graph(name)
             graph = capture_graph(retain_graphs=effective_retain)
             with torch.cuda.graph(graph, pool=graph_pool, stream=stream):
                 forward_mod()
@@ -1240,6 +1251,7 @@ def prepare_from_modules(
         default_steps=params.steps,
         encoder_seq_len=encoder_seq_len,
         drop_idx=drop_idx,
+        weight_formats=(params.quantization, params.text_format),
     )
     server_config = diffusion_server_config(
         model_id=model_id,
@@ -1282,6 +1294,10 @@ def prepare_from_modules(
     session = DiffusionSession()
     session.freeze()
     rebuild_weights = declare_qwen_image_edit_weights(visual, language_model, transformer, vae)
+    export_zero = buffers.zero_ranges()
+    if workspace is not None:
+        export_zero += storage_ranges([workspace.buffer])
+        memory_report["operator_scratch_bytes"] = workspace.nbytes
 
     return PreparedModel(
         device=config.device,
@@ -1293,7 +1309,7 @@ def prepare_from_modules(
         server_config=server_config,
         memory_report=memory_report,
         forwards=forwards,
-        export_zero_ranges=buffers.zero_ranges(),
+        export_zero_ranges=export_zero,
         rebuild_weights=rebuild_weights,
         resources=(
             buffers,

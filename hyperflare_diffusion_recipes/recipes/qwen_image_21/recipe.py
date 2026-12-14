@@ -9,18 +9,20 @@ memory planning run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, param
+from ignition.parameters import ParameterContext, ParameterScope, param
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
     PROMPT_ENCODER_JINJA,
+    DiffusionQuantizationParameters,
     DiffusionResolutionsParameters,
     estimate_diffusion_state_row_bytes,
+    text_projection_elements,
 )
 
 DEFAULT_RESOLUTIONS = "1024x1024,1280x768,768x1280,1344x768,768x1344"
@@ -73,26 +75,25 @@ _QWEN_IMAGE_21_STORED_BYTES = 32_440_133_648
 # language_model.norm, and VAE encoder/quant_conv (29,885,148,712 tensor bytes).
 _QWEN_IMAGE_21_DEVICE_BYTES = 29_900_000_000
 
-# Worst-case default slot row size at 1024x1024 (64x64 = 4,096 unpatched 64-channel FP32 latents)
-# plus 256 cached prefix KV positions across 32 transformer layers (2 x 32 heads x 128 BF16 = 128 MiB).
-_DEFAULT_MAX_IMAGE_TOKENS = (1024 // VAE_SPATIAL_COMPRESSION) * (1024 // VAE_SPATIAL_COMPRESSION)
-_DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
-    prompt_shape=(
-        DEFAULT_MAX_TEXT_TOKENS,
-        NUM_TRANSFORMER_LAYERS,
-        2,
-        NUM_ATTENTION_HEADS,
-        ATTENTION_HEAD_DIM,
-    ),
-    latent_shape=(_DEFAULT_MAX_IMAGE_TOKENS, LATENT_CHANNELS),
-    prompt_dtype="bfloat16",
-    latent_dtype="float32",
-)
+
+def _state_bytes(text_tokens: int, image_tokens: int) -> int:
+    return estimate_diffusion_state_row_bytes(
+        prompt_shape=(NUM_TRANSFORMER_LAYERS, 2, 1, NUM_ATTENTION_HEADS, text_tokens, ATTENTION_HEAD_DIM),
+        latent_shape=(image_tokens, LATENT_CHANNELS),
+    )
+
+
+_DEFAULT_STATE_ROW_BYTES = _state_bytes(DEFAULT_MAX_TEXT_TOKENS, 4096)
 
 
 @dataclass(frozen=True)
-class QwenImage21Parameters(RecipeParameters):
+class QwenImage21Parameters(DiffusionQuantizationParameters):
     """Preparation parameters for single-GPU Qwen-Image-2.1 text-to-image serving."""
+
+    text_elements = text_projection_elements(
+        layers=36, hidden=TEXT_EMBED_DIM, query=4096, kv=1024, intermediate=12288,
+    )
+    dit_elements = NUM_TRANSFORMER_LAYERS * (NUM_ATTENTION_HEADS * ATTENTION_HEAD_DIM) ** 2 * (4 + 3 * 3)
 
     resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
         catalog=DEFAULT_RESOLUTIONS,
@@ -139,6 +140,15 @@ class QwenImage21Parameters(RecipeParameters):
         dict_key="prompt_encoder",
         scope=ParameterScope.COMBINE,
     )
+
+    def adjust_rank_costs(self, costs, context: ParameterContext):
+        costs = super().adjust_rank_costs(costs, context)
+        patches = max(r.width * r.height for r in self.resolutions.parsed()) // VAE_SPATIAL_COMPRESSION**2
+        scratch_tokens = self.max_text_tokens + patches
+        scratch = NUM_TRANSFORMER_LAYERS * 2 * NUM_ATTENTION_HEADS * scratch_tokens * ATTENTION_HEAD_DIM * 2
+        return replace(
+            costs, state_row_bytes=_state_bytes(self.max_text_tokens, patches), graph_bytes=costs.graph_bytes + scratch,
+        )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)

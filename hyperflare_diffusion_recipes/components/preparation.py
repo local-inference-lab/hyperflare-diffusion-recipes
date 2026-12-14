@@ -44,6 +44,7 @@ import torch
 import torch.nn as nn
 
 from hyperflare_diffusion_recipes.components.philox import PhiloxGaussianNoise
+from hyperflare_diffusion_recipes.components.prefix_kv import gather_prefix, scatter_prefix
 from hyperflare_diffusion_recipes.components.state_layout import (
     DiffusionStateArena,
     DiffusionStateLayout,
@@ -437,18 +438,21 @@ class _EncodeGraphForward(nn.Module):
             encoded = self.encoder(input_ids, text_length=text_length.reshape(1)).to(dtype=self.prompt_dtype)
         else:
             encoded = self.encoder(input_ids).to(dtype=self.prompt_dtype)
-        if encoded.shape[1] < self.max_text_tokens:
-            pad_len = self.max_text_tokens - encoded.shape[1]
-            pad_shape = (1, pad_len, *encoded.shape[2:])
-            pad = torch.zeros(pad_shape, dtype=self.prompt_dtype, device=encoded.device)
-            prompt_embeds = torch.cat((encoded, pad), dim=1).contiguous()
+        if encoded.ndim == 6:
+            scatter_prefix(self.exec_buffers.arena, "prompt_embeds", state_rows, active_i32, encoded)
         else:
-            prompt_embeds = encoded[:, : self.max_text_tokens].contiguous()
+            if encoded.shape[1] < self.max_text_tokens:
+                pad_len = self.max_text_tokens - encoded.shape[1]
+                pad_shape = (1, pad_len, *encoded.shape[2:])
+                pad = torch.zeros(pad_shape, dtype=self.prompt_dtype, device=encoded.device)
+                prompt_embeds = torch.cat((encoded, pad), dim=1).contiguous()
+            else:
+                prompt_embeds = encoded[:, : self.max_text_tokens].contiguous()
+            self.exec_buffers.arena.scatter_region("prompt_embeds", prompt_embeds, state_rows, active_i32, allow_zero=False)
 
         seed = self.exec_buffers.sampling_seed[:1].reshape(1, 1).to(torch.int64)
         zero_step = torch.zeros((1, 1), dtype=torch.int32, device=encoded.device)
 
-        self.exec_buffers.arena.scatter_region("prompt_embeds", prompt_embeds, state_rows, active_i32, allow_zero=False)
         self.exec_buffers.arena.scatter_region("text_length", text_length, state_rows, active_i32, allow_zero=False)
         self.exec_buffers.arena.scatter_region("step_index", zero_step, state_rows, active_i32, allow_zero=False)
         self.exec_buffers.arena.scatter_region("seed", seed, state_rows, active_i32, allow_zero=False)
@@ -509,10 +513,15 @@ class _DenoiseGraphForward(nn.Module):
             self.exec_buffers, batch_capacity=1, row_indices=self.row_indices
         )
 
-        prompt_embeds = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
+        if len(self.prompt_shape) == 6:
+            prompt_embeds = gather_prefix(
+                self.exec_buffers.arena, "prompt_embeds", safe_state_rows, self.max_text_tokens, self.patch_tokens,
+            )
+        else:
+            prompt_embeds = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
+            self.exec_buffers.arena.gather_region("prompt_embeds", safe_state_rows, prompt_embeds)
         text_length = torch.empty((1, 1), dtype=torch.int32, device=device)
         stored_latents = torch.empty((1, self.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
-        self.exec_buffers.arena.gather_region("prompt_embeds", safe_state_rows, prompt_embeds)
         self.exec_buffers.arena.gather_region("text_length", safe_state_rows, text_length)
         self.exec_buffers.arena.gather_region("latents", safe_state_rows, stored_latents)
 
@@ -712,6 +721,8 @@ def prepare_diffusion_model(
     extra_resources: Sequence[Any] = (),
     prompt_shape: tuple[int, ...] | None = None,
     zero_ranges_extra: Sequence[torch.Tensor] = (),
+    workspace: Any = None,
+    weight_formats: tuple[str, str] = ("bf16", "bf16"),
     rebuild_weights: Any = None,
 ) -> PreparedModel:
     """Capture `ENCODE`, `DENOISE`, and `DECODE` CUDA graphs and assemble a `PreparedModel`.
@@ -849,28 +860,31 @@ def prepare_diffusion_model(
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
     graphs: dict[str, torch.cuda.CUDAGraph] = {}
 
+    def seed(name):
+        sig = signatures[name]
+        if sig.kind == "diffusion_decode":
+            sample_res = decode_resolutions[name]
+            sample_tok = resolved_buckets[0]
+        elif sig.kind == "diffusion_denoise":
+            sample_res = resolutions_by_patches[sig.token_capacity][0]
+            sample_tok = resolved_buckets[0]
+        else:
+            sample_res = resolutions[0]
+            sample_tok = sig.token_capacity
+        _seed_buffers_for_capture(buffers, resolution=sample_res, token_capacity=sample_tok, steps=default_steps)
+
     with torch.no_grad(), torch.cuda.device(torch_device):
+        # Every shape must reserve scratch before the first graph retains its address.
+        stream.wait_stream(torch.cuda.current_stream(torch_device))
+        with torch.cuda.stream(stream):
+            for name, forward_mod in forwards.items():
+                seed(name)
+                forward_mod()
+                forward_mod()
+        stream.synchronize()
         for name, forward_mod in forwards.items():
-            sig = signatures[name]
-            if sig.kind == "diffusion_decode":
-                sample_res = decode_resolutions[name]
-                sample_tok = resolved_buckets[0]
-            elif sig.kind == "diffusion_denoise":
-                sample_res = resolutions_by_patches[sig.token_capacity][0]
-                sample_tok = resolved_buckets[0]
-            else:
-                sample_res = resolutions[0]
-                sample_tok = sig.token_capacity
-
-            _seed_buffers_for_capture(
-                buffers, resolution=sample_res, token_capacity=sample_tok, steps=default_steps
-            )
-            # Warm up on capture stream so cuBLAS/allocator caches settle before capture.
             with torch.cuda.stream(stream):
-                forward_mod()
-                forward_mod()
-            stream.synchronize()
-
+                seed(name)
             graph = capture_graph(retain_graphs=retain_graphs)
             with torch.cuda.graph(graph, pool=graph_pool, stream=stream):
                 forward_mod()
@@ -927,7 +941,8 @@ def prepare_diffusion_model(
         frontend=contract_lib.diffusion_frontend(),
         iteration_bounds=iter_bounds,
     )
-    resolved_identity = identity or _snapshot_identity(model_id, resolutions, default_steps)
+    identity_key = f"{model_id}:{weight_formats}:{resolved_prompt_shape}"
+    resolved_identity = identity or _snapshot_identity(identity_key, resolutions, default_steps)
     server_config = diffusion_server_config(
         model_id=model_id,
         identity=resolved_identity,
@@ -965,6 +980,9 @@ def prepare_diffusion_model(
     session = DiffusionSession()
     session.freeze()
     export_zero = buffers.zero_ranges()
+    if workspace is not None:
+        export_zero += storage_ranges([workspace.buffer])
+        memory_report["operator_scratch_bytes"] = workspace.nbytes
     if zero_ranges_extra:
         export_zero = export_zero + storage_ranges(list(zero_ranges_extra))
     resolved_rebuild_weights = (
