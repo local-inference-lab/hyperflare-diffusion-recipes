@@ -409,6 +409,7 @@ class _EncodeGraphForward(nn.Module):
         self.exec_buffers = buffers
         self.token_capacity = token_capacity
         self.max_text_tokens = max_text_tokens
+        self.prompt_seq_len = int(buffers.arena.layout.region("prompt_embeds").shape[0])
         self.prompt_dtype = prompt_dtype
         enc_params = inspect.signature(encoder.forward).parameters
         self._accepts_text_length = "text_length" in enc_params or any(
@@ -437,13 +438,13 @@ class _EncodeGraphForward(nn.Module):
             encoded = self.encoder(input_ids, text_length=text_length.reshape(1)).to(dtype=self.prompt_dtype)
         else:
             encoded = self.encoder(input_ids).to(dtype=self.prompt_dtype)
-        if encoded.shape[1] < self.max_text_tokens:
-            pad_len = self.max_text_tokens - encoded.shape[1]
+        if encoded.shape[1] < self.prompt_seq_len:
+            pad_len = self.prompt_seq_len - encoded.shape[1]
             pad_shape = (1, pad_len, *encoded.shape[2:])
             pad = torch.zeros(pad_shape, dtype=self.prompt_dtype, device=encoded.device)
             prompt_embeds = torch.cat((encoded, pad), dim=1).contiguous()
         else:
-            prompt_embeds = encoded[:, : self.max_text_tokens].contiguous()
+            prompt_embeds = encoded[:, : self.prompt_seq_len].contiguous()
 
         seed = self.exec_buffers.sampling_seed[:1].reshape(1, 1).to(torch.int64)
         zero_step = torch.zeros((1, 1), dtype=torch.int32, device=encoded.device)
@@ -496,6 +497,9 @@ class _DenoiseGraphForward(nn.Module):
         self._accepts_seed = "seed" in den_params or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in den_params.values()
         )
+        self._accepts_step_count = "step_count" in den_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in den_params.values()
+        )
         device = buffers.frame_index.device
         self.noise = PhiloxGaussianNoise((1, patch_tokens, patch_dim), dtype=torch.float32).to(device)
         self.register_buffer("row_indices", torch.arange(1, dtype=torch.int64, device=device), persistent=False)
@@ -529,6 +533,8 @@ class _DenoiseGraphForward(nn.Module):
         }
         if self._accepts_seed:
             denoise_kwargs["seed"] = seed
+        if self._accepts_step_count:
+            denoise_kwargs["step_count"] = self.exec_buffers.diffusion_step_count[:1]
         next_latents = self.denoiser(
             current_latents,
             prompt_embeds,

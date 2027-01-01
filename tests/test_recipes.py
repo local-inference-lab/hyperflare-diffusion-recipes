@@ -14,7 +14,9 @@ import sys
 from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler, MiniMaxH3Scheduler
 from diffusers.image_processor import VaeImageProcessor
 from diffusers.models.autoencoders.autoencoder_kl_minimax_h3_image import AutoencoderKLMiniMaxH3Image
+from diffusers.models.autoencoders.autoencoder_kl_qwenimage import AutoencoderKLQwenImage
 from diffusers.models.autoencoders.autoencoder_kl_qwenimage21 import AutoencoderKLQwenImage21
+from diffusers.models.transformers.transformer_krea2 import Krea2Transformer2DModel
 from diffusers.models.transformers.transformer_minimax_h3_image import MiniMaxH3ImageTransformer2DModel
 from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21Transformer2DModel
 from diffusers.models.transformers.transformer_z_image import ZImageTransformer2DModel
@@ -48,6 +50,9 @@ from hyperflare_diffusion_recipes.recipes import aliases, resolve
 from hyperflare_diffusion_recipes.recipes.acestep_v15.bootstrap import declare_acestep_weights
 from hyperflare_diffusion_recipes.recipes.acestep_v15.model import fold_oobleck_decoder_and_drop_encoder
 from hyperflare_diffusion_recipes.recipes.acestep_v15.recipe import AceStepParameters
+from hyperflare_diffusion_recipes.recipes.krea2.bootstrap import declare_krea2_weights
+from hyperflare_diffusion_recipes.recipes.krea2.model import Krea2TextEncoder
+from hyperflare_diffusion_recipes.recipes.krea2.recipe import Krea2Parameters
 from hyperflare_diffusion_recipes.recipes.ltx25.recipe import FIXED_DISTILLED_STEPS, LTX25Parameters
 from hyperflare_diffusion_recipes.recipes.minimax_h3_image.bootstrap import declare_minimax_h3_image_weights
 from hyperflare_diffusion_recipes.recipes.minimax_h3_image.model import (
@@ -78,16 +83,18 @@ def test_recipe_modules_import_without_gpu_or_diffusers():
         "assert 'acestep-v15-xl-turbo' in aliases()\n"
         "assert 'cosmos3-super' in aliases()\n"
         "assert 'cosmos3-super-t2i-4step' in aliases()\n"
+        "assert 'krea-2-turbo' in aliases()\n"
         "assert 'ltx-2.5' in aliases()\n"
         "assert 'minimax-h3-image' in aliases()\n"
         "assert 'qwen-image-2.1-turbo' in aliases()\n"
         "assert 'qwen-image-edit-2509' in aliases()\n"
         "assert 'wan2.2-ti2v-5b' in aliases()\n"
         "assert 'z-image-turbo' in aliases()\n"
-        "assert len(recipes()) == 9\n"
+        "assert len(recipes()) == 10\n"
         "assert resolve('acestep-v15-xl-turbo').checkpoint.repository == 'ACE-Music/acestep-v15-xl-turbo-diffusers'\n"
         "assert resolve('cosmos3-super').checkpoint.repository == 'nvidia/Cosmos3-Super'\n"
         "assert resolve('cosmos3-super-t2i-4step').checkpoint.repository == 'nvidia/Cosmos3-Super-Text2Image-4Step'\n"
+        "assert resolve('krea-2-turbo').checkpoint.repository == 'krea/Krea-2-Turbo'\n"
         "assert resolve('ltx-2.5').checkpoint.repository == 'Lightricks/LTX-2.5-Diffusers'\n"
         "assert resolve('minimax-h3-image').checkpoint.repository == 'MiniMaxAI/MiniMax-H3-Image'\n"
         "assert resolve('qwen-image-2.1-turbo').checkpoint.repository == 'Qwen/Qwen-Image-2.1-Turbo'\n"
@@ -107,6 +114,7 @@ def test_recipe_catalog_resolution_and_parameters():
         "acestep-v15-xl-turbo",
         "cosmos3-super",
         "cosmos3-super-t2i-4step",
+        "krea-2-turbo",
         "ltx-2.5",
         "minimax-h3-image",
         "qwen-image-2.1-turbo",
@@ -167,6 +175,25 @@ def test_recipe_catalog_resolution_and_parameters():
     assert zimage.recipe.parameters.steps == 8
     assert zimage.recipe.parameters.prompt_encoder == PROMPT_ENCODER_JINJA
 
+    krea2 = resolve("krea-2-turbo")
+    assert krea2.recipe.name == "krea2"
+    assert krea2.recipe.sampling_defaults is None
+    assert krea2.recipe.page_tokens == 0
+    assert krea2.checkpoint.repository == "krea/Krea-2-Turbo"
+    assert krea2.checkpoint.architecture == "Krea2Pipeline"
+    assert krea2.recipe.tensor_parallel == (1,)
+    assert isinstance(krea2.recipe.parameters, Krea2Parameters)
+    assert krea2.recipe.parameters.steps == 8
+    assert krea2.recipe.parameters.max_text_tokens == 512
+    assert krea2.recipe.parameters.prompt_encoder == PROMPT_ENCODER_JINJA
+    assert [r.label for r in krea2.recipe.parameters.resolutions.parsed()] == [
+        "1024x1024",
+        "1280x768",
+        "768x1280",
+        "1344x768",
+        "768x1344",
+    ]
+
     bad_minimax = MiniMaxH3ImageParameters(steps=4)
     with pytest.raises(UsageError, match="fixed 6-step PDD"):
         bad_minimax.validate(ParameterContext(recipe=minimax.recipe, checkpoint=minimax.checkpoint))
@@ -210,6 +237,37 @@ def test_z_image_turbo_resolves_local_diffusers_snapshot(tmp_path: Path):
     assert resolve("z-image-turbo").checkpoint.architecture == "ZImagePipeline"
 
 
+def test_krea2_resolves_local_diffusers_snapshot(tmp_path: Path):
+    snapshot = tmp_path / "krea-2-turbo-local"
+    snapshot.mkdir()
+    (snapshot / "model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "Krea2Pipeline",
+                "transformer": ["diffusers", "Krea2Transformer2DModel"],
+                "text_encoder": ["transformers", "Qwen3VLModel"],
+                "vae": ["diffusers", "AutoencoderKLQwenImage"],
+                "is_distilled": True,
+                "patch_size": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    for subdir, filename in (
+        ("transformer", "diffusion_pytorch_model.safetensors"),
+        ("text_encoder", "model.safetensors"),
+        ("vae", "diffusion_pytorch_model.safetensors"),
+    ):
+        comp_dir = snapshot / subdir
+        comp_dir.mkdir()
+        save_file({"w": torch.zeros((2, 2), dtype=torch.bfloat16)}, str(comp_dir / filename))
+
+    resolved = resolve(str(snapshot))
+    assert resolved.recipe.name == "krea2"
+    assert resolved.directory == snapshot
+    assert resolved.checkpoint.architecture == "Krea2Pipeline"
+
+
 @pytest.mark.parametrize(
     ("argv", "expected_substrings"),
     [
@@ -218,12 +276,17 @@ def test_z_image_turbo_resolves_local_diffusers_snapshot(tmp_path: Path):
             (
                 "acestep-v15-xl-turbo",
                 "cosmos3-super-t2i-4step",
+                "krea-2-turbo",
                 "ltx-2.5",
                 "minimax-h3-image",
                 "qwen-image-2.1-turbo",
                 "qwen-image-edit-2509",
                 "z-image-turbo",
             ),
+        ),
+        (
+            ["export", "krea-2-turbo", "--help"],
+            ("krea/Krea-2-Turbo", "--resolutions", "--steps", "--max-text-tokens"),
         ),
         (
             ["export", "acestep-v15-xl-turbo", "--help"],
@@ -870,6 +933,61 @@ def test_diffusion_recipes_declare_weights_cover_active_parameters():
         declare_acestep_weights(qwen3, ace_cond, ace_dit, ace_vae),
         expected_tensors=ace_expected,
         excluded_tensors=ace_excluded,
+    )
+
+    # 5. Krea-2-Turbo: encode_stage shares transformer.text_fusion/txt_in without duplicating dit views,
+    # and drops Qwen3-VL visual tower, language_model.layers[2], language_model.norm, and VAE encoder/quant_conv.
+    krea_dit = Krea2Transformer2DModel(
+        in_channels=16,
+        num_layers=2,
+        attention_head_dim=16,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=64,
+        timestep_embed_dim=16,
+        text_hidden_dim=24,
+        num_text_layers=2,
+        text_num_attention_heads=2,
+        text_num_key_value_heads=2,
+        text_intermediate_size=48,
+        num_layerwise_text_blocks=1,
+        num_refiner_text_blocks=1,
+        axes_dims_rope=(4, 6, 6),
+    )
+    krea_encode = Krea2TextEncoder(
+        qwen3_vl,
+        krea_dit,
+        max_text_tokens=32,
+        select_layers=(1, 2),
+        prefix_len=4,
+        suffix_token_ids=(1, 2, 3),
+    )
+    krea_vae = AutoencoderKLQwenImage(
+        base_dim=8,
+        z_dim=4,
+        dim_mult=[1, 1],
+        num_res_blocks=1,
+        temperal_downsample=[False],
+    )
+    krea_expected = {
+        **{f"encode.embed_tokens.{k}": p for k, p in krea_encode.embed_tokens.named_parameters()},
+        **{f"encode.layers.{k}": p for k, p in krea_encode.layers.named_parameters()},
+        **{f"transformer.{k}": p for k, p in krea_dit.named_parameters()},
+        **{f"vae.post_quant_conv.{k}": p for k, p in krea_vae.post_quant_conv.named_parameters()},
+        **{f"vae.decoder.{k}": p for k, p in krea_vae.decoder.named_parameters()},
+    }
+    krea_excluded = {
+        **{f"vl.layer2.{k}": p for k, p in qwen3_vl.model.language_model.layers[2].named_parameters()},
+        **{f"vl.visual.{k}": p for k, p in qwen3_vl.model.visual.named_parameters()},
+        **{f"vl.lm_head.{k}": p for k, p in qwen3_vl.lm_head.named_parameters()},
+        **{f"vl.norm.{k}": p for k, p in qwen3_vl.model.language_model.norm.named_parameters()},
+        **{f"vae.encoder.{k}": p for k, p in krea_vae.encoder.named_parameters()},
+        **{f"vae.quant_conv.{k}": p for k, p in krea_vae.quant_conv.named_parameters()},
+    }
+    _assert_weight_declaration_coverage(
+        declare_krea2_weights(krea_encode, krea_dit, krea_vae),
+        expected_tensors=krea_expected,
+        excluded_tensors=krea_excluded,
     )
 
 

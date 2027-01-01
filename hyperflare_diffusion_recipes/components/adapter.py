@@ -1,0 +1,1427 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Offline preparation and signed core export for diffusion LoRA and LoKR adapters."""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import math
+import os
+from pathlib import Path
+import re
+from typing import Any
+
+from ignition.errors import PreparationError, UsageError
+from ignition.preparation import contract as contract_mod
+from ignition.preparation.core_snapshot import export_options
+from ignition.preparation.core_storage import (
+    AliasedFixedVaGuard,
+    CoreStorage,
+    choose_disjoint_device_window,
+)
+from ignition.preparation.execution import GraphSignature, PreparedExecution
+from ignition.preparation.model_core import export_core
+from ignition.preparation.module_images import ModuleImages
+from ignition.preparation.persistent import persistent_empty, tensor_from_pointer
+from ignition.preparation.prepared_weights import PreparedWeightImporter, PreparedWeightViewSpec
+import torch
+
+_FLOAT_DTYPES: dict[str, torch.dtype] = {
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
+    "float32": torch.float32,
+}
+
+_FP8_E4M3_MAX = 448.0
+_MXFP8_SCALE_VEC_SIZE = 32
+_MXFP8_ROW_TILE = 128
+_MXFP8_K_TILE = 4
+_MXFP8_VALUES_SUFFIX = ".values"
+_MXFP8_SCALE_MMA_SUFFIX = ".scale_mma"
+_MXFP8_AUX_SUFFIXES: tuple[str, ...] = (".scale_rows", ".values_tiled")
+_MXFP8_CONTAINER_SUFFIXES: tuple[str, ...] = (".mxfp8_weight.weight", ".mxfp8_weight", ".weight")
+
+_COMPONENT_PREFIX_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("dit.", ("transformer.", "diffusion_model.", "unet.", "model.diffusion_model.", "")),
+    ("transformer.", ("dit.", "diffusion_model.", "unet.", "")),
+    ("text_encoder.", ("te.", "te1.", "text_encoder_1.")),
+    ("text_encoder_2.", ("te2.",)),
+)
+
+_KOHYA_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("lora_transformer_", "dit."),
+    ("lora_unet_", "dit."),
+    ("lycoris_", "dit."),
+    ("lora_te1_", "text_encoder."),
+    ("lora_te2_", "text_encoder_2."),
+    ("lora_te_", "text_encoder."),
+)
+
+
+@dataclass(frozen=True)
+class LoraPatch:
+    """Normalized low-rank additive weight delta `alpha_scale * (B @ A)`."""
+
+    target_key: str
+    lora_a: torch.Tensor
+    lora_b: torch.Tensor
+    alpha_scale: float
+
+    @property
+    def delta_shape(self) -> tuple[int, ...]:
+        if self.lora_b.ndim == 2 and self.lora_a.ndim == 2:
+            return (int(self.lora_b.shape[0]), int(self.lora_a.shape[1]))
+        if self.lora_b.ndim == 4 and self.lora_a.ndim == 4:
+            return (
+                int(self.lora_b.shape[0]),
+                int(self.lora_a.shape[1]),
+                int(self.lora_a.shape[2]),
+                int(self.lora_a.shape[3]),
+            )
+        raise ValueError(
+            f"unsupported LoRA tensor ranks for {self.target_key!r}: "
+            f"A={tuple(self.lora_a.shape)}, B={tuple(self.lora_b.shape)}"
+        )
+
+
+@dataclass(frozen=True)
+class LokrPatch:
+    """Normalized Kronecker-product additive weight delta `alpha_scale * kron(W1, W2)`."""
+
+    target_key: str
+    w1: torch.Tensor | None
+    w1_a: torch.Tensor | None
+    w1_b: torch.Tensor | None
+    w2: torch.Tensor | None
+    w2_a: torch.Tensor | None
+    w2_b: torch.Tensor | None
+    t2: torch.Tensor | None
+    alpha_scale: float
+
+    @property
+    def w1_shape(self) -> tuple[int, int]:
+        if self.w1 is not None:
+            return (int(self.w1.shape[0]), int(self.w1.shape[1]))
+        assert self.w1_a is not None and self.w1_b is not None
+        return (int(self.w1_a.shape[0]), int(self.w1_b.shape[1]))
+
+    @property
+    def w2_shape(self) -> tuple[int, ...]:
+        if self.w2 is not None:
+            return tuple(int(d) for d in self.w2.shape)
+        if self.t2 is not None:
+            assert self.w2_a is not None and self.w2_b is not None
+            return (
+                int(self.w2_a.shape[0]),
+                int(self.w2_b.shape[0]),
+                int(self.t2.shape[2]),
+                int(self.t2.shape[3]),
+            )
+        assert self.w2_a is not None and self.w2_b is not None
+        return (int(self.w2_a.shape[0]), int(self.w2_b.shape[1]))
+
+    @property
+    def delta_shape(self) -> tuple[int, ...]:
+        m1, n1 = self.w1_shape
+        w2_s = self.w2_shape
+        if len(w2_s) == 2:
+            return (m1 * w2_s[0], n1 * w2_s[1])
+        if len(w2_s) == 4:
+            return (m1 * w2_s[0], n1 * w2_s[1], w2_s[2], w2_s[3])
+        raise ValueError(
+            f"unsupported LoKR W2 rank for {self.target_key!r}: W1={self.w1_shape}, W2={w2_s}"
+        )
+
+
+AdapterPatch = LoraPatch | LokrPatch
+
+
+@dataclass(frozen=True)
+class BaseWeightSpan:
+    """One verified fixed-VA byte span inside a base core allocation."""
+
+    allocation_name: str
+    allocation_fixed_va: int
+    byte_offset: int
+    byte_length: int
+    base_va: int
+
+
+@dataclass(frozen=True)
+class MatchedMxfp8Target:
+    """Paired packed MXFP8 (`values` + `scale_mma`) base-weight metadata."""
+
+    values_view: Mapping[str, Any]
+    scale_mma_view: Mapping[str, Any]
+    scale_mma_span: BaseWeightSpan
+    in_features: int
+    padded_in_features: int
+    out_features: int
+
+
+@dataclass(frozen=True)
+class MatchedPatch:
+    """Adapter patch bound to one verified dense or paired MXFP8 base core weight."""
+
+    patch: AdapterPatch
+    view: Mapping[str, Any]
+    allocation_name: str
+    allocation_fixed_va: int
+    byte_offset: int
+    byte_length: int
+    base_va: int
+    dtype: torch.dtype
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    mxfp8: MatchedMxfp8Target | None = None
+
+    @property
+    def base_spans(self) -> tuple[BaseWeightSpan, ...]:
+        primary = BaseWeightSpan(
+            allocation_name=self.allocation_name,
+            allocation_fixed_va=self.allocation_fixed_va,
+            byte_offset=self.byte_offset,
+            byte_length=self.byte_length,
+            base_va=self.base_va,
+        )
+        if self.mxfp8 is not None:
+            return (primary, self.mxfp8.scale_mma_span)
+        return (primary,)
+
+
+def _strip_peft_wrappers(key: str) -> str:
+    for prefix in ("base_model.model.", "base_model."):
+        if key.startswith(prefix):
+            key = key[len(prefix) :]
+    return key
+
+
+def _split_adapter_tensor_key(raw_key: str) -> tuple[str, str]:
+    """Classify one safetensors key into `(module_key, role)`."""
+    key = _strip_peft_wrappers(raw_key)
+    patterns: tuple[tuple[str, str], ...] = (
+        (r"\.lora_A(?:\.[^.]+)?\.weight$", "lora_a"),
+        (r"\.lora_B(?:\.[^.]+)?\.weight$", "lora_b"),
+        (r"\.lora_down(?:\.[^.]+)?\.weight$", "lora_a"),
+        (r"\.lora_up(?:\.[^.]+)?\.weight$", "lora_b"),
+        (r"\.lokr_w1$", "lokr_w1"),
+        (r"\.lokr_w1_a$", "lokr_w1_a"),
+        (r"\.lokr_w1_b$", "lokr_w1_b"),
+        (r"\.lokr_w2$", "lokr_w2"),
+        (r"\.lokr_w2_a$", "lokr_w2_a"),
+        (r"\.lokr_w2_b$", "lokr_w2_b"),
+        (r"\.lokr_t2$", "lokr_t2"),
+        (r"\.alpha$", "alpha"),
+    )
+    for pattern, role in patterns:
+        match = re.search(pattern, key)
+        if match is not None:
+            return key[: match.start()], role
+    raise UsageError(f"unsupported adapter tensor key {raw_key!r}")
+
+
+def parse_adapter_state_dict(tensors: Mapping[str, torch.Tensor]) -> list[AdapterPatch]:
+    """Parse LoRA and LoKR tensors into normalized additive patch descriptors."""
+    grouped: dict[str, dict[str, torch.Tensor]] = {}
+    for raw_key, tensor in sorted(tensors.items()):
+        module_key, role = _split_adapter_tensor_key(raw_key)
+        bucket = grouped.setdefault(module_key, {})
+        if role in bucket:
+            raise UsageError(f"duplicate adapter tensor role {role!r} for module {module_key!r}")
+        bucket[role] = tensor
+
+    patches: list[AdapterPatch] = []
+    for module_key, roles in sorted(grouped.items()):
+        alpha_tensor = roles.pop("alpha", None)
+        alpha_val = float(alpha_tensor.item()) if alpha_tensor is not None else None
+        if alpha_val is not None and not math.isfinite(alpha_val):
+            raise UsageError(f"adapter alpha for {module_key!r} must be finite")
+
+        role_names = set(roles.keys())
+        if role_names == {"lora_a", "lora_b"}:
+            lora_a = roles["lora_a"]
+            lora_b = roles["lora_b"]
+            if lora_a.ndim not in (2, 4) or lora_a.ndim != lora_b.ndim:
+                raise UsageError(
+                    f"LoRA {module_key!r} expects matching 2D or 4D tensors, got "
+                    f"A={tuple(lora_a.shape)} and B={tuple(lora_b.shape)}"
+                )
+            rank = int(lora_a.shape[0])
+            if rank <= 0 or int(lora_b.shape[1]) != rank:
+                raise UsageError(
+                    f"LoRA {module_key!r} rank mismatch: A={tuple(lora_a.shape)}, B={tuple(lora_b.shape)}"
+                )
+            if lora_b.ndim == 4 and tuple(lora_b.shape[2:]) != (1, 1):
+                raise UsageError(
+                    f"4D LoRA {module_key!r} expects B kernel shape (1, 1), got {tuple(lora_b.shape)}"
+                )
+            scale = 1.0 if alpha_val is None else (alpha_val / float(rank))
+            patches.append(LoraPatch(module_key, lora_a, lora_b, scale))
+            continue
+
+        lokr_allowed = {"lokr_w1", "lokr_w1_a", "lokr_w1_b", "lokr_w2", "lokr_w2_a", "lokr_w2_b", "lokr_t2"}
+        if role_names and role_names <= lokr_allowed:
+            w1 = roles.get("lokr_w1")
+            w1_a = roles.get("lokr_w1_a")
+            w1_b = roles.get("lokr_w1_b")
+            w2 = roles.get("lokr_w2")
+            w2_a = roles.get("lokr_w2_a")
+            w2_b = roles.get("lokr_w2_b")
+            t2 = roles.get("lokr_t2")
+
+            if (w1 is None) == (w1_a is None and w1_b is None):
+                raise UsageError(f"LoKR {module_key!r} must provide either lokr_w1 or (lokr_w1_a, lokr_w1_b)")
+            if (w1_a is None) != (w1_b is None):
+                raise UsageError(f"LoKR {module_key!r} requires both lokr_w1_a and lokr_w1_b")
+            if (w2 is None) == (w2_a is None and w2_b is None):
+                raise UsageError(f"LoKR {module_key!r} must provide either lokr_w2 or (lokr_w2_a, lokr_w2_b)")
+            if (w2_a is None) != (w2_b is None):
+                raise UsageError(f"LoKR {module_key!r} requires both lokr_w2_a and lokr_w2_b")
+            if t2 is not None and (w2 is not None or w2_a is None or w2_b is None):
+                raise UsageError(f"LoKR {module_key!r} lokr_t2 requires factorized (lokr_w2_a, lokr_w2_b)")
+
+            if w1 is not None and w1.ndim != 2:
+                raise UsageError(f"LoKR {module_key!r} lokr_w1 must be 2D, got {tuple(w1.shape)}")
+            if w1_a is not None and w1_b is not None:
+                if w1_a.ndim != 2 or w1_b.ndim != 2 or int(w1_a.shape[1]) != int(w1_b.shape[0]):
+                    raise UsageError(
+                        f"LoKR {module_key!r} W1 factor mismatch: {tuple(w1_a.shape)} vs {tuple(w1_b.shape)}"
+                    )
+            if w2 is not None and w2.ndim not in (2, 4):
+                raise UsageError(f"LoKR {module_key!r} lokr_w2 must be 2D or 4D, got {tuple(w2.shape)}")
+            if t2 is not None:
+                assert w2_a is not None and w2_b is not None
+                if (
+                    t2.ndim != 4
+                    or w2_a.ndim != 2
+                    or w2_b.ndim != 2
+                    or int(w2_a.shape[1]) != int(t2.shape[0])
+                    or int(w2_b.shape[1]) != int(t2.shape[1])
+                ):
+                    raise UsageError(
+                        f"LoKR {module_key!r} Tucker shape mismatch: "
+                        f"t2={tuple(t2.shape)}, w2_a={tuple(w2_a.shape)}, w2_b={tuple(w2_b.shape)}"
+                    )
+            elif w2_a is not None and w2_b is not None:
+                if w2_a.ndim != 2 or w2_b.ndim != 2 or int(w2_a.shape[1]) != int(w2_b.shape[0]):
+                    raise UsageError(
+                        f"LoKR {module_key!r} W2 factor mismatch: {tuple(w2_a.shape)} vs {tuple(w2_b.shape)}"
+                    )
+
+            # Follow LyCORIS scaling: full (w1, w2) uses scale 1.0; factorized factors scale by alpha / rank.
+            factor_rank: int | None = None
+            if w2_b is not None:
+                factor_rank = int(t2.shape[0]) if t2 is not None else int(w2_b.shape[0])
+            elif w1_b is not None:
+                factor_rank = int(w1_b.shape[0])
+            if factor_rank is None or alpha_val is None:
+                scale = 1.0
+            else:
+                scale = alpha_val / float(factor_rank)
+            patches.append(
+                LokrPatch(
+                    target_key=module_key,
+                    w1=w1,
+                    w1_a=w1_a,
+                    w1_b=w1_b,
+                    w2=w2,
+                    w2_a=w2_a,
+                    w2_b=w2_b,
+                    t2=t2,
+                    alpha_scale=scale,
+                )
+            )
+            continue
+
+        raise UsageError(
+            f"unsupported or incomplete adapter tensor group for {module_key!r}: {sorted(role_names)}"
+        )
+
+    if not patches:
+        raise UsageError("adapter checkpoint contains no supported LoRA or LoKR patches")
+    return patches
+
+
+def resolve_adapter_checkpoint(
+    source: str | Path,
+    *,
+    hub_cache: Path | None = None,
+    filename: str | None = None,
+) -> tuple[Path, str]:
+    """Resolve a local safetensors file, local directory, or Hugging Face repo to `(safetensors_path, default_name)`."""
+    raw = Path(source)
+    if raw.is_file():
+        if raw.suffix != ".safetensors":
+            raise UsageError(f"adapter file must be .safetensors, got {raw}")
+        return raw.resolve(), raw.stem
+    if raw.is_dir():
+        st_files = sorted(p for p in raw.glob("*.safetensors") if p.is_file())
+        if filename is not None:
+            candidate = raw / filename
+            if not candidate.is_file():
+                raise UsageError(f"adapter weight file {filename!r} not found in {raw}")
+            return candidate.resolve(), candidate.stem
+        if len(st_files) != 1:
+            raise UsageError(
+                f"expected exactly one .safetensors file in {raw}, found {len(st_files)}; pass --weight-name"
+            )
+        return st_files[0].resolve(), raw.name
+
+    # Treat `org/repo` as a Hugging Face repository ID.
+    spec = str(source).strip()
+    if "/" not in spec:
+        raise UsageError(f"adapter source {source!r} does not exist and is not a Hugging Face repo ID")
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+
+    cache_str = None if hub_cache is None else str(hub_cache)
+    if filename is not None:
+        downloaded = Path(hf_hub_download(repo_id=spec, filename=filename, cache_dir=cache_str))
+        return downloaded.resolve(), spec
+    # Prefer already-cached snapshot files if present, otherwise download safetensors from the Hub.
+    try:
+        snap = Path(
+            snapshot_download(
+                repo_id=spec,
+                allow_patterns=["*.safetensors"],
+                cache_dir=cache_str,
+                local_files_only=True,
+            )
+        )
+    except Exception:
+        snap = Path(
+            snapshot_download(
+                repo_id=spec,
+                allow_patterns=["*.safetensors"],
+                cache_dir=cache_str,
+            )
+        )
+    st_files = sorted(p for p in snap.glob("*.safetensors") if p.is_file())
+    if len(st_files) != 1:
+        if not st_files:
+            files = [f for f in HfApi().list_repo_files(spec) if f.endswith(".safetensors")]
+            raise UsageError(f"no .safetensors adapter file found in {spec} (available: {files})")
+        raise UsageError(
+            f"multiple .safetensors files in {spec}: {[p.name for p in st_files]}; pass --weight-name"
+        )
+    return st_files[0].resolve(), spec
+
+
+def load_adapter_patches(safetensors_path: Path) -> list[AdapterPatch]:
+    from safetensors import safe_open
+
+    tensors: dict[str, torch.Tensor] = {}
+    with safe_open(str(safetensors_path), framework="pt", device="cpu") as handle:
+        for key in handle.keys():
+            tensors[key] = handle.get_tensor(key)
+    return parse_adapter_state_dict(tensors)
+
+
+def _as_view_dict(view: PreparedWeightViewSpec | Mapping[str, Any]) -> Mapping[str, Any]:
+    if isinstance(view, PreparedWeightViewSpec):
+        return {
+            "name": view.name,
+            "dtype": view.dtype,
+            "shape": view.shape,
+            "stride": view.stride,
+            "allocation_name": view.allocation_name,
+            "memory": view.memory,
+            "offset": view.offset,
+            "nbytes": view.nbytes,
+            "storage_class": view.storage_class,
+            "packing": None if view.packing is None else view.packing.format,
+        }
+    return view
+
+
+def _packing_format(raw_packing: Any) -> str:
+    if raw_packing is None:
+        return ""
+    if isinstance(raw_packing, str):
+        return raw_packing
+    if isinstance(raw_packing, Mapping):
+        return str(raw_packing.get("format", ""))
+    return str(getattr(raw_packing, "format", ""))
+
+
+def _canonical_view_key(view_name: str) -> str:
+    """Convert `dit.transformer_blocks[0].attn.to_q.weight` to `dit.transformer_blocks.0.attn.to_q`."""
+    normalized = re.sub(r"\[(\d+)\]", r".\1", view_name)
+    if normalized.endswith(".weight"):
+        normalized = normalized[: -len(".weight")]
+    return normalized
+
+
+def _mxfp8_module_key_from_stem(stem: str) -> str:
+    """Convert a normalized MXFP8 container stem into its canonical module target key."""
+    for suffix in _MXFP8_CONTAINER_SUFFIXES:
+        if stem.endswith(suffix):
+            return stem[: -len(suffix)]
+    return stem
+
+
+def _validate_device_weight_view(
+    view: Mapping[str, Any],
+    alloc_by_name: Mapping[str, Mapping[str, Any]],
+) -> BaseWeightSpan:
+    view_name = str(view["name"])
+    if str(view.get("memory", "")) != "device":
+        raise UsageError(f"base weight {view_name!r} is not stored in device memory")
+    storage_class = str(view.get("storage_class", ""))
+    if storage_class not in ("weights", "tuned_weights", "mixed"):
+        raise UsageError(
+            f"base weight {view_name!r} has storage_class {storage_class!r} (expected payload-backed weights)"
+        )
+    alloc_name = str(view["allocation_name"])
+    alloc = alloc_by_name.get(alloc_name)
+    if alloc is None or alloc.get("address") is None:
+        raise PreparationError(
+            f"base core allocation {alloc_name!r} lacks a fixed virtual address"
+        )
+    fixed_va = int(alloc["address"])
+    byte_offset = int(view["offset"])
+    byte_length = int(view["nbytes"])
+    return BaseWeightSpan(
+        allocation_name=alloc_name,
+        allocation_fixed_va=fixed_va,
+        byte_offset=byte_offset,
+        byte_length=byte_length,
+        base_va=fixed_va + byte_offset,
+    )
+
+
+def resolve_base_views(
+    patches: Sequence[AdapterPatch],
+    base_views: Sequence[PreparedWeightViewSpec | Mapping[str, Any]],
+    base_allocations: Sequence[Mapping[str, Any]],
+    *,
+    key_normalizer: Callable[[str], str] | None = None,
+) -> list[MatchedPatch]:
+    """Bind every adapter patch to a unique dense or paired MXFP8 base weight in `PreparedWeightCatalog`."""
+    alloc_by_name = {str(a["name"]): a for a in base_allocations}
+    normalized_views = [_as_view_dict(view) for view in base_views]
+
+    # Index paired MXFP8 views (`<stem>.values` + `<stem>.scale_mma`) and any auxiliary copies.
+    mxfp8_groups: dict[str, dict[str, Mapping[str, Any]]] = {}
+    mxfp8_aux_stems: dict[str, list[str]] = {}
+    mxfp8_member_names: set[str] = set()
+    for view in normalized_views:
+        raw_name = str(view["name"])
+        norm_name = re.sub(r"\[(\d+)\]", r".\1", raw_name)
+        if norm_name.endswith(_MXFP8_VALUES_SUFFIX):
+            stem = norm_name[: -len(_MXFP8_VALUES_SUFFIX)]
+            mxfp8_groups.setdefault(stem, {})["values"] = view
+            mxfp8_member_names.add(raw_name)
+        elif norm_name.endswith(_MXFP8_SCALE_MMA_SUFFIX):
+            stem = norm_name[: -len(_MXFP8_SCALE_MMA_SUFFIX)]
+            mxfp8_groups.setdefault(stem, {})["scale_mma"] = view
+            mxfp8_member_names.add(raw_name)
+        else:
+            for aux_suffix in _MXFP8_AUX_SUFFIXES:
+                if norm_name.endswith(aux_suffix):
+                    stem = norm_name[: -len(aux_suffix)]
+                    mxfp8_aux_stems.setdefault(stem, []).append(raw_name)
+                    mxfp8_member_names.add(raw_name)
+                    break
+
+    # Build lookup entries: `("dense", view)` or `("mxfp8", (stem, values_view, scale_mma_view))`.
+    dotted_index: dict[str, list[tuple[str, Any]]] = {}
+    underscore_index: dict[str, list[tuple[str, Any]]] = {}
+
+    def _register_entry(canon: str, entry: tuple[str, Any]) -> None:
+        dotted_index.setdefault(canon, []).append(entry)
+        underscore_index.setdefault(canon.replace(".", "_"), []).append(entry)
+
+    for stem, pair in sorted(mxfp8_groups.items()):
+        if "values" in pair and "scale_mma" in pair:
+            canon = _mxfp8_module_key_from_stem(stem)
+            _register_entry(canon, ("mxfp8", (stem, pair["values"], pair["scale_mma"])))
+
+    for view in normalized_views:
+        raw_name = str(view["name"])
+        if raw_name in mxfp8_member_names:
+            continue
+        canon = _canonical_view_key(raw_name)
+        _register_entry(canon, ("dense", view))
+
+    def _entry_label(entry: tuple[str, Any]) -> str:
+        kind, payload = entry
+        if kind == "dense":
+            return str(payload["name"])
+        return str(payload[1]["name"])
+
+    def _lookup(target_key: str) -> tuple[str, Any]:
+        clean = re.sub(r"\[(\d+)\]", r".\1", target_key)
+        if clean.endswith(".weight"):
+            clean = clean[: -len(".weight")]
+        seeds: list[str] = [clean]
+        if key_normalizer is not None:
+            normalized = key_normalizer(clean)
+            if normalized and normalized != clean:
+                norm_clean = re.sub(r"\[(\d+)\]", r".\1", normalized)
+                if norm_clean.endswith(".weight"):
+                    norm_clean = norm_clean[: -len(".weight")]
+                seeds.insert(0, norm_clean)
+        candidates: list[str] = []
+        for seed in seeds:
+            candidates.append(seed)
+            for canonical_prefix, aliases in _COMPONENT_PREFIX_ALIASES:
+                for alias in aliases:
+                    if alias and seed.startswith(alias):
+                        candidates.append(canonical_prefix + seed[len(alias) :])
+                    elif not alias and "." in seed:
+                        candidates.append(canonical_prefix + seed)
+        for cand in candidates:
+            hits = dotted_index.get(cand)
+            if hits:
+                if len(hits) > 1:
+                    raise UsageError(
+                        f"adapter target {target_key!r} matched multiple base views: "
+                        f"{[_entry_label(h) for h in hits]}"
+                    )
+                return hits[0]
+        # Kohya/LyCORIS underscore-flattened keys (e.g. lora_unet_transformer_blocks_0_attn_to_q).
+        for kohya_prefix, canonical_prefix in _KOHYA_PREFIXES:
+            if clean.startswith(kohya_prefix):
+                flat = canonical_prefix.replace(".", "_") + clean[len(kohya_prefix) :]
+                hits = underscore_index.get(flat)
+                if hits:
+                    if len(hits) > 1:
+                        raise UsageError(
+                            f"adapter target {target_key!r} matched multiple base views: "
+                            f"{[_entry_label(h) for h in hits]}"
+                        )
+                    return hits[0]
+        flat_direct = clean.replace(".", "_")
+        hits = underscore_index.get(flat_direct)
+        if hits:
+            if len(hits) > 1:
+                raise UsageError(
+                    f"adapter target {target_key!r} matched multiple base views: "
+                    f"{[_entry_label(h) for h in hits]}"
+                )
+            return hits[0]
+        raise UsageError(
+            f"adapter target {target_key!r} does not match any prepared weight view in the base core"
+        )
+
+    matched: list[MatchedPatch] = []
+    seen_views: set[str] = set()
+    for patch in patches:
+        kind, payload = _lookup(patch.target_key)
+        if kind == "dense":
+            view = payload
+            view_name = str(view["name"])
+            if view_name in seen_views:
+                raise UsageError(f"multiple adapter patches target the same base weight {view_name!r}")
+            seen_views.add(view_name)
+
+            packing_fmt = _packing_format(view.get("packing"))
+            if packing_fmt:
+                raise UsageError(
+                    f"base weight {view_name!r} uses packed/quantized layout {packing_fmt!r}; "
+                    "unquantized floating-point or paired MXFP8 base weights are required for patching"
+                )
+            dtype_name = str(view["dtype"])
+            torch_dtype = _FLOAT_DTYPES.get(dtype_name)
+            if torch_dtype is None:
+                raise UsageError(
+                    f"base weight {view_name!r} has unsupported dtype {dtype_name!r} for additive patching "
+                    "(supported: bfloat16, float16, float32, or paired MXFP8 values+scale_mma)"
+                )
+            span = _validate_device_weight_view(view, alloc_by_name)
+            view_shape = tuple(int(d) for d in view["shape"])
+            view_stride = tuple(int(s) for s in view["stride"])
+            if patch.delta_shape != view_shape:
+                raise UsageError(
+                    f"adapter target {patch.target_key!r} delta shape {patch.delta_shape} does not match "
+                    f"base weight {view_name!r} shape {view_shape}"
+                )
+            matched.append(
+                MatchedPatch(
+                    patch=patch,
+                    view=view,
+                    allocation_name=span.allocation_name,
+                    allocation_fixed_va=span.allocation_fixed_va,
+                    byte_offset=span.byte_offset,
+                    byte_length=span.byte_length,
+                    base_va=span.base_va,
+                    dtype=torch_dtype,
+                    shape=view_shape,
+                    stride=view_stride,
+                )
+            )
+            continue
+
+        assert kind == "mxfp8"
+        stem, values_view, scale_mma_view = payload
+        values_name = str(values_view["name"])
+        scale_name = str(scale_mma_view["name"])
+        if values_name in seen_views:
+            raise UsageError(f"multiple adapter patches target the same base weight {values_name!r}")
+        seen_views.add(values_name)
+
+        aux = mxfp8_aux_stems.get(stem)
+        if aux:
+            raise UsageError(
+                f"MXFP8 base weight {values_name!r} retains auxiliary views {aux!r} that would become stale "
+                "under in-place MXFP8 patching"
+            )
+        val_packing = _packing_format(values_view.get("packing"))
+        if val_packing not in ("", "mxfp8"):
+            raise UsageError(
+                f"MXFP8 values view {values_name!r} has unsupported packing {val_packing!r}"
+            )
+        scale_packing = _packing_format(scale_mma_view.get("packing"))
+        if scale_packing not in ("", "mxfp8"):
+            raise UsageError(
+                f"MXFP8 scale_mma view {scale_name!r} has unsupported packing {scale_packing!r}"
+            )
+        if str(values_view["dtype"]) != "float8_e4m3fn":
+            raise UsageError(
+                f"MXFP8 values view {values_name!r} expected dtype 'float8_e4m3fn', got {values_view['dtype']!r}"
+            )
+        if str(scale_mma_view["dtype"]) not in ("float8_e8m0fnu", "uint8"):
+            raise UsageError(
+                f"MXFP8 scale_mma view {scale_name!r} expected dtype 'float8_e8m0fnu' or 'uint8', "
+                f"got {scale_mma_view['dtype']!r}"
+            )
+
+        values_span = _validate_device_weight_view(values_view, alloc_by_name)
+        scale_span = _validate_device_weight_view(scale_mma_view, alloc_by_name)
+
+        delta_shape = patch.delta_shape
+        if len(delta_shape) != 2:
+            raise UsageError(
+                f"MXFP8 patching requires 2-D linear deltas for {patch.target_key!r}, got shape {delta_shape}"
+            )
+        out_features, in_features = delta_shape
+        values_shape = tuple(int(d) for d in values_view["shape"])
+        values_stride = tuple(int(s) for s in values_view["stride"])
+        if len(values_shape) != 2:
+            raise UsageError(
+                f"MXFP8 values view {values_name!r} must be 2-D, got shape {values_shape}"
+            )
+        val_m, val_k_pad = values_shape
+        expected_k_pad = ((in_features + 127) // 128) * 128
+        if val_m != out_features or val_k_pad != expected_k_pad:
+            raise UsageError(
+                f"adapter target {patch.target_key!r} delta shape {delta_shape} does not match "
+                f"MXFP8 base weight {values_name!r} shape {values_shape} (expected ({out_features}, {expected_k_pad}))"
+            )
+        if values_stride != (val_k_pad, 1) or values_span.byte_length != val_m * val_k_pad:
+            raise UsageError(
+                f"MXFP8 values view {values_name!r} must be contiguous row-major "
+                f"(stride={values_stride}, nbytes={values_span.byte_length})"
+            )
+
+        m_tiles = math.ceil(val_m / _MXFP8_ROW_TILE)
+        k_tiles = math.ceil(val_k_pad / (_MXFP8_SCALE_VEC_SIZE * _MXFP8_K_TILE))
+        expected_scale_shape = (32, 4, m_tiles, 4, k_tiles, 1)
+        expected_scale_stride = (16, 4, k_tiles * 512, 1, 512, m_tiles * k_tiles * 512)
+        expected_scale_bytes = m_tiles * k_tiles * 512
+        scale_shape = tuple(int(d) for d in scale_mma_view["shape"])
+        scale_stride = tuple(int(s) for s in scale_mma_view["stride"])
+        if scale_shape != expected_scale_shape or scale_stride != expected_scale_stride:
+            raise UsageError(
+                f"MXFP8 scale_mma view {scale_name!r} layout mismatch: "
+                f"got shape={scale_shape} stride={scale_stride}, "
+                f"expected shape={expected_scale_shape} stride={expected_scale_stride}"
+            )
+        if scale_span.byte_length != expected_scale_bytes:
+            raise UsageError(
+                f"MXFP8 scale_mma view {scale_name!r} byte length {scale_span.byte_length} "
+                f"does not match expected {expected_scale_bytes}"
+            )
+
+        matched.append(
+            MatchedPatch(
+                patch=patch,
+                view=values_view,
+                allocation_name=values_span.allocation_name,
+                allocation_fixed_va=values_span.allocation_fixed_va,
+                byte_offset=values_span.byte_offset,
+                byte_length=values_span.byte_length,
+                base_va=values_span.base_va,
+                dtype=torch.bfloat16,
+                shape=values_shape,
+                stride=values_stride,
+                mxfp8=MatchedMxfp8Target(
+                    values_view=values_view,
+                    scale_mma_view=scale_mma_view,
+                    scale_mma_span=scale_span,
+                    in_features=in_features,
+                    padded_in_features=val_k_pad,
+                    out_features=out_features,
+                ),
+            )
+        )
+
+    matched.sort(key=lambda m: (m.allocation_name, m.byte_offset))
+    return matched
+
+
+def _kronecker_product(w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor:
+    if w2.ndim == 2:
+        m1, n1 = w1.shape
+        m2, n2 = w2.shape
+        return (w1[:, None, :, None] * w2[None, :, None, :]).reshape(m1 * m2, n1 * n2)
+    if w2.ndim == 4:
+        m1, n1 = w1.shape
+        m2, n2, kh, kw = w2.shape
+        return (
+            w1[:, None, :, None, None, None] * w2[None, :, None, :, :, :]
+        ).reshape(m1 * m2, n1 * n2, kh, kw)
+    raise ValueError(f"unsupported LoKR W2 rank {w2.ndim}")
+
+
+def _encode_adapter_cache_key(name: str) -> str:
+    """Encode an adapter identifier into a portable single-component directory name matching Helios `model_key`."""
+    cleaned = name.strip()
+    if not cleaned:
+        raise UsageError("adapter name must be nonempty")
+    encoded = cleaned.replace("/", "--")
+    if encoded in (".", "..") or any(sep in encoded for sep in ("/", "\\", "\0")):
+        raise UsageError(f"adapter name {name!r} is not a valid cache key")
+    return encoded
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def _mxfp8_begin_to_staging(
+    values_src: torch.Tensor,
+    scale_mma_phys_src: torch.Tensor,
+    staged_2d: torch.Tensor,
+) -> None:
+    """Dequantize one MXFP8 weight matrix directly into FP32 `staged_2d` (zero full-matrix temp)."""
+    out_features, padded_in = values_src.shape
+    k_blocks = padded_in // _MXFP8_SCALE_VEC_SIZE
+    m_tiles = math.ceil(out_features / _MXFP8_ROW_TILE)
+    k_tiles = math.ceil(k_blocks / _MXFP8_K_TILE)
+
+    scale_rows_f32 = (
+        scale_mma_phys_src.permute(0, 1, 4, 3, 2, 5)
+        .reshape(m_tiles * _MXFP8_ROW_TILE, k_tiles * _MXFP8_K_TILE)[:out_features, :k_blocks]
+        .view(torch.float8_e8m0fnu)
+        .to(torch.float32)
+    )
+    staged_2d.copy_(values_src)
+    staged_2d.view(out_features, k_blocks, _MXFP8_SCALE_VEC_SIZE).mul_(scale_rows_f32.unsqueeze(-1))
+
+
+def _mxfp8_accumulate_to_staging(
+    staged_2d: torch.Tensor,
+    delta: torch.Tensor,
+    adapter_scale: torch.Tensor,
+    in_features: int,
+) -> None:
+    """Accumulate `adapter_scale * delta` in FP32 directly into `staged_2d[:, :in_features]`."""
+    padded_in = staged_2d.shape[1]
+    if in_features == padded_in:
+        staged_2d.addcmul_(delta, adapter_scale)
+    else:
+        staged_2d[:, :in_features].addcmul_(delta, adapter_scale)
+
+
+def _mxfp8_commit_from_staging(
+    staged_2d: torch.Tensor,
+    values_dst: torch.Tensor,
+    scale_mma_phys_dst: torch.Tensor,
+    in_features: int,
+) -> None:
+    """Requantize FP32 `staged_2d` in place into MXFP8 `values_dst` and `scale_mma_phys_dst`.
+
+    Matches `b12x.quantization.mxfp8.quantize_mxfp8_rows_torch` bit-for-bit.
+    """
+    out_features, padded_in = values_dst.shape
+    k_blocks = padded_in // _MXFP8_SCALE_VEC_SIZE
+    m_tiles = math.ceil(out_features / _MXFP8_ROW_TILE)
+    k_tiles = math.ceil(k_blocks / _MXFP8_K_TILE)
+
+    if in_features < padded_in:
+        staged_2d[:, in_features:].zero_()
+    blocked = staged_2d.view(out_features, k_blocks, _MXFP8_SCALE_VEC_SIZE)
+    max_abs = torch.maximum(blocked.amax(dim=-1), -blocked.amin(dim=-1))
+    safe = torch.where(max_abs > 0.0, max_abs / _FP8_E4M3_MAX, torch.ones_like(max_abs))
+    exponent = torch.ceil(torch.log2(safe)).clamp(-127.0, 127.0)
+    scale_u8 = (exponent + 127.0).to(torch.uint8)
+    new_scale_f32 = scale_u8.view(torch.float8_e8m0fnu).to(torch.float32)
+    blocked.div_(new_scale_f32.unsqueeze(-1)).clamp_(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
+    values_dst.copy_(staged_2d)
+
+    if out_features == m_tiles * _MXFP8_ROW_TILE and k_blocks == k_tiles * _MXFP8_K_TILE:
+        packed = scale_u8.view(1, m_tiles, 4, 32, k_tiles, 4).permute(0, 1, 4, 3, 2, 5)
+    else:
+        padded_u8 = torch.full(
+            (1, m_tiles * _MXFP8_ROW_TILE, k_tiles * _MXFP8_K_TILE),
+            127,
+            dtype=torch.uint8,
+            device=values_dst.device,
+        )
+        padded_u8[0, :out_features, :k_blocks] = scale_u8
+        packed = padded_u8.view(1, m_tiles, 4, 32, k_tiles, 4).permute(0, 1, 4, 3, 2, 5)
+    scale_mma_phys_dst.copy_(packed)
+
+
+def _apply_mxfp8_patch_inplace(
+    values_dst: torch.Tensor,
+    scale_mma_phys_dst: torch.Tensor,
+    delta: torch.Tensor,
+    adapter_scale: torch.Tensor,
+    in_features: int,
+) -> None:
+    """Single-tensor helper executing begin + accumulate + commit via a local staging buffer."""
+    staged = torch.empty(values_dst.shape, dtype=torch.float32, device=values_dst.device)
+    _mxfp8_begin_to_staging(values_dst, scale_mma_phys_dst, staged)
+    _mxfp8_accumulate_to_staging(staged, delta, adapter_scale, in_features)
+    _mxfp8_commit_from_staging(staged, values_dst, scale_mma_phys_dst, in_features)
+
+
+def _view_tensor_at_va(
+    matched: MatchedPatch,
+    cuda_device: torch.device,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, int]:
+    if matched.mxfp8 is not None:
+        mx = matched.mxfp8
+        values_t = tensor_from_pointer(
+            matched.base_va,
+            shape=(mx.out_features, mx.padded_in_features),
+            dtype=torch.float8_e4m3fn,
+            device=cuda_device,
+            nbytes=matched.byte_length,
+        )
+        m_tiles = math.ceil(mx.out_features / _MXFP8_ROW_TILE)
+        k_tiles = math.ceil(mx.padded_in_features / (_MXFP8_SCALE_VEC_SIZE * _MXFP8_K_TILE))
+        scale_phys_t = tensor_from_pointer(
+            mx.scale_mma_span.base_va,
+            shape=(1, m_tiles, k_tiles, 32, 4, 4),
+            dtype=torch.uint8,
+            device=cuda_device,
+            nbytes=mx.scale_mma_span.byte_length,
+        )
+        return (values_t, scale_phys_t, mx.in_features)
+    tensor = tensor_from_pointer(
+        matched.base_va,
+        shape=matched.shape,
+        dtype=matched.dtype,
+        device=cuda_device,
+        nbytes=matched.byte_length,
+    )
+    if tuple(tensor.stride()) != matched.stride:
+        tensor = tensor.as_strided(matched.shape, matched.stride)
+    return tensor
+
+
+def resolve_recipe_key_normalizer(
+    preparation: Mapping[str, Any] | None,
+    model_identity: str,
+) -> Callable[[str], str] | None:
+    """Resolve a diffusion-recipe adapter key normalizer matching the base core metadata."""
+    from hyperflare_diffusion_recipes.recipes import recipes
+    from hyperflare_diffusion_recipes.recipes.krea2.recipe import normalize_krea2_adapter_key
+
+    normalizers: Mapping[str, Callable[[str], str]] = {
+        "krea2": normalize_krea2_adapter_key,
+    }
+    recipe_name = str(preparation.get("recipe", "")) if isinstance(preparation, Mapping) else ""
+    if recipe_name and recipe_name in normalizers:
+        return normalizers[recipe_name]
+    if model_identity:
+        for recipe in recipes():
+            fn = normalizers.get(recipe.name)
+            if fn is None:
+                continue
+            for ckpt in recipe.checkpoints:
+                if model_identity in (ckpt.repository, ckpt.revision, ckpt.alias):
+                    return fn
+    return None
+
+
+def export_adapter_core(
+    *,
+    base_core: str | Path,
+    adapter_source: str | Path,
+    publisher: Any,
+    source_profiles: Sequence[Mapping[str, Any]],
+    output_path: Path | None = None,
+    core_cache: Path | None = None,
+    hub_cache: Path | None = None,
+    staging: Path | None = None,
+    adapter_name: str | None = None,
+    default_scale: float = 1.0,
+    weight_name: str | None = None,
+    deployment: str | None = None,
+    device: int = 0,
+    form: str = "directory",
+    progress: Any = None,
+    console: Any = None,
+    key_normalizer: Callable[[str], str] | None = None,
+) -> dict[str, Any]:
+    """Prepare and export a signed weight-patching adapter core bound to `base_core`."""
+    if not math.isfinite(default_scale):
+        raise UsageError("default_scale must be a finite float")
+    if output_path is None and core_cache is None:
+        raise UsageError("export-adapter requires either --output or a configured core cache")
+
+    safetensors_path, inferred_name = resolve_adapter_checkpoint(
+        adapter_source,
+        hub_cache=hub_cache,
+        filename=weight_name,
+    )
+    resolved_name = (adapter_name or inferred_name).strip()
+    if not resolved_name:
+        raise UsageError("adapter name must be nonempty")
+    patches = load_adapter_patches(safetensors_path)
+
+    with PreparedWeightImporter.open(
+        base_core,
+        profiles=source_profiles,
+        cache=core_cache,
+        deployment=deployment,
+        verify_payloads=False,
+        load_payloads=False,
+        load_ranks=True,
+    ) as importer:
+        tp = importer.tensor_parallel
+        if tp != 1:
+            raise UsageError(
+                f"offline adapter export currently supports TP=1 base cores (base core has TP={tp})"
+            )
+        base_allocations = importer.rank_allocations(0)
+        base_reservations = importer.rank_reservations(0)
+        base_views = tuple(importer.rank_catalog(0).views.values())
+        base_model_identity = importer.model_identity
+        base_core_id_hex = importer.core_id
+        base_hardware = importer.hardware_identity or "adapter"
+        if not base_allocations:
+            raise PreparationError(
+                "base core metadata lacks allocation addresses; rebuild flare_heliopause"
+            )
+
+        resolved_normalizer = (
+            key_normalizer
+            if key_normalizer is not None
+            else resolve_recipe_key_normalizer(importer.preparation, base_model_identity)
+        )
+        matched = resolve_base_views(
+            patches, base_views, base_allocations, key_normalizer=resolved_normalizer
+        )
+        adapter_base_spans: list[dict[str, Any]] = []
+        for item in matched:
+            for span in item.base_spans:
+                digest = importer.adapter_span_commitment(
+                    0, span.allocation_name, span.byte_offset, span.byte_length
+                )
+                adapter_base_spans.append(
+                    {
+                        "allocation": span.allocation_name,
+                        "fixed_va": span.allocation_fixed_va,
+                        "byte_offset": span.byte_offset,
+                        "byte_length": span.byte_length,
+                        "base_payload_sha256": base64.b64encode(digest).decode("ascii"),
+                    }
+                )
+
+    if output_path is not None:
+        destination = Path(output_path)
+        update_adapter_ref: tuple[Path, str] | None = None
+    else:
+        assert core_cache is not None
+        adapter_key = _encode_adapter_cache_key(resolved_name)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        entry_id = f"{base_hardware}-tp1-{stamp}"
+        destination = Path(core_cache) / "adapters" / adapter_key / entry_id
+        update_adapter_ref = (Path(core_cache) / "adapters" / "refs" / adapter_key, entry_id)
+
+    if destination.exists():
+        raise FileExistsError(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    adapter_window = choose_disjoint_device_window(base_allocations, base_reservations)
+    cuda_dev = torch.device("cuda", device)
+    touched_va_spans = [
+        (span.base_va, span.base_va + span.byte_length)
+        for item in matched
+        for span in item.base_spans
+    ]
+
+    alias_guard: AliasedFixedVaGuard | None = None
+    storage: CoreStorage | None = None
+    prepared: PreparedExecution | None = None
+
+    with ModuleImages() as images:
+        try:
+            torch.cuda.set_device(device)
+            torch.cuda.init()
+            # Reserve and alias touched base fixed VAs BEFORE CoreStorage so CUDA places
+            # the base 1 GiB reservations at their exact fixed addresses.
+            alias_guard = AliasedFixedVaGuard(device, touched_va_spans)
+            storage = CoreStorage(device=device, device_window=adapter_window)
+            with storage:
+                def _persist_tensor(src: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+                    contig = src.to(dtype=target_dtype).contiguous()
+                    dst = persistent_empty(contig.shape, target_dtype, cuda_dev)
+                    dst.copy_(contig)
+                    storage.numeric_storage.record(dst)
+                    return dst
+
+                adapter_scale = _persist_tensor(torch.ones((1,), dtype=torch.float32), torch.float32)
+
+                # Materialize adapter parameters into one contiguous persistent device allocation
+                # (avoiding hundreds of 2 MiB caching-allocator segments during VMM remaps), pre-baking
+                # static alpha / rank scaling in FP32 before casting to each target weight's dtype.
+                dense_ops: list[tuple[str, torch.Tensor, tuple[torch.Tensor, ...]]] = []
+                staged_ops: list[
+                    tuple[str, str, tuple[torch.Tensor, torch.Tensor, int], tuple[torch.Tensor, ...]]
+                ] = []
+                owned_tensors: list[torch.Tensor] = [adapter_scale]
+
+                for item in matched:
+                    base_target_gpu = _view_tensor_at_va(item, cuda_dev)
+                    patch = item.patch
+                    if isinstance(patch, LoraPatch):
+                        a_gpu = _persist_tensor(patch.lora_a, item.dtype)
+                        b_scaled = _persist_tensor(
+                            patch.lora_b.to(dtype=torch.float32) * patch.alpha_scale, item.dtype
+                        )
+                        owned_tensors.extend((a_gpu, b_scaled))
+                        op_kind = "lora_2d" if a_gpu.ndim == 2 else "lora_4d"
+                        params: tuple[torch.Tensor, ...] = (a_gpu, b_scaled)
+                    else:
+                        assert isinstance(patch, LokrPatch)
+                        scale = patch.alpha_scale
+                        if patch.w1 is not None:
+                            w1_gpu = _persist_tensor(
+                                patch.w1.to(dtype=torch.float32) * scale, item.dtype
+                            )
+                            owned_tensors.append(w1_gpu)
+                            w1_tensors: tuple[torch.Tensor, ...] = (w1_gpu,)
+                        else:
+                            assert patch.w1_a is not None and patch.w1_b is not None
+                            w1_a_gpu = _persist_tensor(
+                                patch.w1_a.to(dtype=torch.float32) * scale, item.dtype
+                            )
+                            w1_b_gpu = _persist_tensor(patch.w1_b, item.dtype)
+                            owned_tensors.extend((w1_a_gpu, w1_b_gpu))
+                            w1_tensors = (w1_a_gpu, w1_b_gpu)
+
+                        if patch.w2 is not None:
+                            w2_gpu = _persist_tensor(patch.w2, item.dtype)
+                            owned_tensors.append(w2_gpu)
+                            w2_tensors: tuple[torch.Tensor, ...] = (w2_gpu,)
+                            w2_mode = "full"
+                        elif patch.t2 is not None:
+                            assert patch.w2_a is not None and patch.w2_b is not None
+                            t2_gpu = _persist_tensor(patch.t2, item.dtype)
+                            w2_a_gpu = _persist_tensor(patch.w2_a, item.dtype)
+                            w2_b_gpu = _persist_tensor(patch.w2_b, item.dtype)
+                            owned_tensors.extend((t2_gpu, w2_a_gpu, w2_b_gpu))
+                            w2_tensors = (t2_gpu, w2_a_gpu, w2_b_gpu)
+                            w2_mode = "tucker"
+                        else:
+                            assert patch.w2_a is not None and patch.w2_b is not None
+                            w2_a_gpu = _persist_tensor(patch.w2_a, item.dtype)
+                            w2_b_gpu = _persist_tensor(patch.w2_b, item.dtype)
+                            owned_tensors.extend((w2_a_gpu, w2_b_gpu))
+                            w2_tensors = (w2_a_gpu, w2_b_gpu)
+                            w2_mode = "factor"
+                        op_kind = f"lokr_{len(w1_tensors)}_{w2_mode}"
+                        params = w1_tensors + w2_tensors
+
+                    if item.mxfp8 is not None:
+                        assert isinstance(base_target_gpu, tuple)
+                        target_key = str(item.mxfp8.values_view["name"])
+                        staged_ops.append((target_key, op_kind, base_target_gpu, params))
+                    else:
+                        assert isinstance(base_target_gpu, torch.Tensor)
+                        dense_ops.append((op_kind, base_target_gpu, params))
+
+                def _compute_delta(
+                    op_kind: str,
+                    params: tuple[torch.Tensor, ...],
+                    target_shape: tuple[int, ...] | None = None,
+                ) -> torch.Tensor:
+                    if op_kind == "lora_2d":
+                        a_t, b_t = params
+                        return torch.mm(b_t, a_t)
+                    if op_kind == "lora_4d":
+                        a_t, b_t = params
+                        assert target_shape is not None
+                        return torch.mm(b_t.flatten(1), a_t.flatten(1)).reshape(target_shape)
+                    _, w1_count_s, w2_mode = op_kind.split("_", 2)
+                    w1_count = int(w1_count_s)
+                    w1_parts = params[:w1_count]
+                    w2_parts = params[w1_count:]
+                    w1_mat = w1_parts[0] if w1_count == 1 else torch.mm(w1_parts[0], w1_parts[1])
+                    if w2_mode == "full":
+                        w2_mat = w2_parts[0]
+                    elif w2_mode == "factor":
+                        w2_mat = torch.mm(w2_parts[0], w2_parts[1])
+                    else:
+                        t2_t, w2_a_t, w2_b_t = w2_parts
+                        w2_mat = torch.einsum("ijkl,oi,pj->opkl", t2_t, w2_a_t, w2_b_t)
+                    return _kronecker_product(w1_mat, w2_mat)
+
+                def _apply_dense() -> None:
+                    scale_by_dtype: dict[torch.dtype, torch.Tensor] = {}
+                    for op_kind, base_target, params in dense_ops:
+                        delta = _compute_delta(op_kind, params, base_target.shape)
+                        sc = scale_by_dtype.get(base_target.dtype)
+                        if sc is None:
+                            sc = adapter_scale.to(base_target.dtype)
+                            scale_by_dtype[base_target.dtype] = sc
+                        base_target.addcmul_(delta, sc)
+                        del delta
+
+                # Allocate one dedicated zero-payload fixed-VA staging buffer when any target
+                # requires staged dequant -> accumulate -> requant across stacked adapters.
+                staging_pool: Any = None
+                adapter_staging: torch.Tensor | None = None
+                export_zero_ranges: list[tuple[int, int]] = []
+                buffers: dict[str, torch.Tensor] = {"adapter_scale": adapter_scale}
+                staging_buffer_name = ""
+
+                if staged_ops:
+                    max_staging_elems = max(
+                        int(values_t.shape[0]) * int(values_t.shape[1])
+                        for _, _, (values_t, _, _), _ in staged_ops
+                    )
+                    adapter_staging, staging_zero_range, staging_pool = storage.isolated_zero_buffer(
+                        (max_staging_elems,), torch.float32
+                    )
+                    owned_tensors.append(adapter_staging)
+                    export_zero_ranges.append(staging_zero_range)
+                    buffers["adapter_staging"] = adapter_staging
+                    staging_buffer_name = "adapter_staging"
+
+                # Eager warmup to compile cuBLAS/PyTorch kernels before graph capture.
+                capture_stream = torch.cuda.Stream(device=cuda_dev)
+                graphs: dict[str, torch.cuda.CUDAGraph] = {}
+                signatures: dict[str, GraphSignature] = {}
+                patch_targets: dict[str, str] = {}
+
+                with torch.no_grad():
+                    with torch.cuda.stream(capture_stream):
+                        with torch.cuda.use_mem_pool(storage.warmup_pool()):
+                            if dense_ops:
+                                _apply_dense()
+                            for _, op_kind, (values_t, scale_phys_t, in_f), params in staged_ops:
+                                assert adapter_staging is not None
+                                out_f, k_pad = values_t.shape
+                                staged_2d = adapter_staging[: out_f * k_pad].view(out_f, k_pad)
+                                _mxfp8_begin_to_staging(values_t, scale_phys_t, staged_2d)
+                                delta = _compute_delta(op_kind, params)
+                                _mxfp8_accumulate_to_staging(staged_2d, delta, adapter_scale, in_f)
+                                del delta
+                                _mxfp8_commit_from_staging(staged_2d, values_t, scale_phys_t, in_f)
+                    capture_stream.synchronize()
+                    torch.cuda.synchronize(device)
+
+                    if dense_ops:
+                        dense_graph = torch.cuda.CUDAGraph(keep_graph=True)
+                        with torch.cuda.graph(dense_graph, pool=storage.graph_pool, stream=capture_stream):
+                            _apply_dense()
+                        dense_graph.instantiate()
+                        graphs["patch_accumulate"] = dense_graph
+                        signatures["patch_accumulate"] = GraphSignature(
+                            kind="patch_accumulate",
+                            batch_capacity=1,
+                            token_capacity=1,
+                            inputs=("adapter_scale",),
+                        )
+
+                    for idx, (target_key, op_kind, (values_t, scale_phys_t, in_f), params) in enumerate(
+                        staged_ops
+                    ):
+                        assert adapter_staging is not None
+                        out_f, k_pad = values_t.shape
+                        staged_2d = adapter_staging[: out_f * k_pad].view(out_f, k_pad)
+
+                        g_begin = torch.cuda.CUDAGraph(keep_graph=True)
+                        with torch.cuda.graph(g_begin, pool=storage.graph_pool, stream=capture_stream):
+                            _mxfp8_begin_to_staging(values_t, scale_phys_t, staged_2d)
+                        g_begin.instantiate()
+                        begin_name = f"patch_begin_{idx}"
+                        graphs[begin_name] = g_begin
+                        signatures[begin_name] = GraphSignature(
+                            kind="patch_begin",
+                            batch_capacity=1,
+                            token_capacity=1,
+                            inputs=(),
+                        )
+                        patch_targets[begin_name] = target_key
+
+                        g_acc = torch.cuda.CUDAGraph(keep_graph=True)
+                        with torch.cuda.graph(g_acc, pool=storage.graph_pool, stream=capture_stream):
+                            delta = _compute_delta(op_kind, params)
+                            _mxfp8_accumulate_to_staging(staged_2d, delta, adapter_scale, in_f)
+                            del delta
+                        g_acc.instantiate()
+                        acc_name = f"patch_accumulate_{idx}"
+                        graphs[acc_name] = g_acc
+                        signatures[acc_name] = GraphSignature(
+                            kind="patch_accumulate",
+                            batch_capacity=1,
+                            token_capacity=1,
+                            inputs=("adapter_scale",),
+                        )
+                        patch_targets[acc_name] = target_key
+
+                        g_commit = torch.cuda.CUDAGraph(keep_graph=True)
+                        with torch.cuda.graph(g_commit, pool=storage.graph_pool, stream=capture_stream):
+                            _mxfp8_commit_from_staging(staged_2d, values_t, scale_phys_t, in_f)
+                        g_commit.instantiate()
+                        commit_name = f"patch_commit_{idx}"
+                        graphs[commit_name] = g_commit
+                        signatures[commit_name] = GraphSignature(
+                            kind="patch_commit",
+                            batch_capacity=1,
+                            token_capacity=1,
+                            inputs=(),
+                        )
+                        patch_targets[commit_name] = target_key
+
+                    torch.cuda.synchronize(device)
+
+                patch_input_map = {
+                    "patch_begin": {},
+                    "patch_accumulate": contract_mod.patch_inputs(),
+                    "patch_commit": {},
+                }
+                graph_contracts = contract_mod.graph_contracts(
+                    signatures,
+                    patch_input_map,
+                    continuation=None,
+                    patch_targets=patch_targets,
+                )
+                mc = contract_mod.model_contract(
+                    vocabulary=0,
+                    input_vocabulary=0,
+                    page_tokens=0,
+                    graphs=graph_contracts,
+                    frontend=None,
+                )
+
+                class _AdapterPreparedExecution(PreparedExecution):
+                    def close(self) -> None:
+                        for g in self.graphs.values():
+                            reset = getattr(g, "reset", None)
+                            if callable(reset):
+                                reset()
+                        if alias_guard is not None:
+                            alias_guard.close()
+
+                resources: list[Any] = list(owned_tensors)
+                if staging_pool is not None:
+                    resources.append(staging_pool)
+                prepared = _AdapterPreparedExecution(
+                    device=device,
+                    graphs=graphs,
+                    buffers=buffers,
+                    signatures=signatures,
+                    max_active=1,
+                    resources=tuple(resources),
+                    export_zero_ranges=tuple(export_zero_ranges),
+                    export_excluded_external_ranges=alias_guard.reservation_ranges,
+                )
+                adapter_meta: dict[str, Any] = {
+                    "adapter_name": resolved_name,
+                    "base_model_identity": base_model_identity,
+                    "source_base_core_id": base64.b64encode(
+                        bytes.fromhex(base_core_id_hex)
+                    ).decode("ascii"),
+                    "default_scale": float(default_scale),
+                }
+                if staging_buffer_name:
+                    adapter_meta["staging_buffer"] = staging_buffer_name
+                prepared.server_config = {
+                    "model_id": resolved_name,
+                    "assets": {},
+                    "model_contract": mc,
+                    "adapter": adapter_meta,
+                    "adapter_base_spans": adapter_base_spans,
+                }
+                prepared.core_data = None
+                prepared.rebuild_weights = None
+
+                with export_options(core_cache):
+                    export_result = export_core(
+                        prepared,
+                        images,
+                        storage,
+                        destination,
+                        options={},
+                        publisher=publisher,
+                        progress=progress,
+                        console=console,
+                        staging=staging,
+                        form=form,
+                        use_cache=False,
+                    )
+        finally:
+            if alias_guard is not None:
+                alias_guard.close()
+            if storage is not None:
+                storage.close()
+
+    if update_adapter_ref is not None:
+        ref_path, entry_id = update_adapter_ref
+        _atomic_write_text(ref_path, f"{entry_id}\n")
+
+    return {
+        "adapter_name": resolved_name,
+        "base_model_identity": base_model_identity,
+        "base_core_id": base_core_id_hex,
+        "path": str(destination),
+        "patched_weights": len(matched),
+        "touched_bytes": sum(span.byte_length for item in matched for span in item.base_spans),
+        "form": export_result.form,
+    }
+
+
+def cli_export_adapter(args) -> int:
+    """CLI handler for `ignition-diffusion export-adapter`."""
+    from ignition.cli.config import Configuration
+    from ignition.cli.publishing import public_profiles
+    from ignition.cli.serve import signing_publisher
+
+    configuration = Configuration.load(args.config)
+    profiles = public_profiles(args, configuration)
+    publisher = signing_publisher(configuration, args)
+    core_cache = configuration.directory("core_cache")
+    hub_cache = configuration.directory("hub_cache")
+    staging = configuration.directory("export_staging")
+    result = export_adapter_core(
+        base_core=args.base_core,
+        adapter_source=args.adapter,
+        publisher=publisher,
+        source_profiles=profiles,
+        output_path=args.output,
+        core_cache=core_cache,
+        hub_cache=hub_cache,
+        staging=staging,
+        adapter_name=args.name,
+        default_scale=args.default_scale,
+        weight_name=args.weight_name,
+        deployment=args.deployment,
+        device=args.gpu,
+        form=args.form,
+    )
+    touched_mib = result["touched_bytes"] / (1024 * 1024)
+    print(
+        f"Exported adapter '{result['adapter_name']}' -> {result['path']} "
+        f"({result['patched_weights']} weights, {touched_mib:.2f} MiB touched)"
+    )
+    return 0

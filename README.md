@@ -13,6 +13,7 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
 | `acestep-v15-xl-turbo` | `ACE-Music/acestep-v15-xl-turbo-diffusers` | Text (+ optional lyrics) → 48 kHz stereo audio (`/v1/audio/speech`, BF16/MXFP8) | 1 | 8 (1–32) |
 | `cosmos3-super` | `nvidia/Cosmos3-Super` | Text + image → text + image (omni, MXFP8/BF16, CFG) | 1 | 35 (1–50) |
 | `cosmos3-super-t2i-4step` | `nvidia/Cosmos3-Super-Text2Image-4Step` | Text → text + image (omni, MXFP8/BF16) | 1 | 4 (fixed) |
+| `krea-2-turbo` | `krea/Krea-2-Turbo` | Text → image (BF16/MXFP8, distilled) | 1 | 8 (1–50) |
 | `ltx-2.5` | `Lightricks/LTX-2.5-Diffusers` | Text + image → video + audio (distilled, BF16/MXFP8/NVFP4) | 1 | 8 (fixed) |
 | `qwen-image-2.1-turbo` | `Qwen/Qwen-Image-2.1-Turbo` | Text → image | 1 | 8 (1–64) |
 | `qwen-image-2.1` | `Qwen/Qwen-Image-2.1` | Text → image | 1 | 8 (1–64) |
@@ -26,8 +27,9 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
 - `hyperflare_diffusion_recipes/recipes/` — model recipes registered with
   `ignition.cli.main`.
 - `hyperflare_diffusion_recipes/components/` — reusable CUDA-graph-safe
-  preparation components (`flow_matching`, `nv12`, `philox`, `preparation`,
-  `state_layout`, `mxfp8`, `nvfp4`, `omni_text`, `cosmos3_vision`).
+  preparation components (`adapter`, `flow_matching`, `nv12`, `philox`,
+  `preparation`, `state_layout`, `mxfp8`, `nvfp4`, `omni_text`,
+  `cosmos3_vision`).
 - `hyperflare_diffusion_recipes/parameters.py`,
   `hyperflare_diffusion_recipes/cli.py` — offline-importable resolution and
   state-row helpers and the `ignition-diffusion` CLI entrypoint.
@@ -42,6 +44,7 @@ Install dependencies (resolving `ignition[prepare]` from
 ```sh
 uv sync --extra test
 .venv/bin/ignition-diffusion export z-image-turbo --gpus 0
+.venv/bin/ignition-diffusion export-adapter --base-core CORE --adapter SOURCE
 ```
 
 Serve the exported core with the native `flare` binary from
