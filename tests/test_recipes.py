@@ -85,23 +85,25 @@ def test_recipe_modules_import_without_gpu_or_diffusers():
         "assert 'cosmos3-super-t2i-4step' in aliases()\n"
         "assert 'krea-2-turbo' in aliases()\n"
         "assert 'ltx-2.5' in aliases()\n"
+        "assert 'minimax-h3' in aliases()\n"
         "assert 'minimax-h3-image' in aliases()\n"
         "assert 'qwen-image-2.1-turbo' in aliases()\n"
         "assert 'qwen-image-edit-2509' in aliases()\n"
         "assert 'wan2.2-ti2v-5b' in aliases()\n"
         "assert 'z-image-turbo' in aliases()\n"
-        "assert len(recipes()) == 10\n"
+        "assert len(recipes()) == 11\n"
         "assert resolve('acestep-v15-xl-turbo').checkpoint.repository == 'ACE-Music/acestep-v15-xl-turbo-diffusers'\n"
         "assert resolve('cosmos3-super').checkpoint.repository == 'nvidia/Cosmos3-Super'\n"
         "assert resolve('cosmos3-super-t2i-4step').checkpoint.repository == 'nvidia/Cosmos3-Super-Text2Image-4Step'\n"
         "assert resolve('krea-2-turbo').checkpoint.repository == 'krea/Krea-2-Turbo'\n"
         "assert resolve('ltx-2.5').checkpoint.repository == 'Lightricks/LTX-2.5-Diffusers'\n"
+        "assert resolve('minimax-h3').checkpoint.repository == 'MiniMaxAI/MiniMax-H3'\n"
         "assert resolve('minimax-h3-image').checkpoint.repository == 'MiniMaxAI/MiniMax-H3-Image'\n"
         "assert resolve('qwen-image-2.1-turbo').checkpoint.repository == 'Qwen/Qwen-Image-2.1-Turbo'\n"
         "assert resolve('qwen-image-edit-2509').checkpoint.repository == 'Qwen/Qwen-Image-Edit-2509'\n"
         "assert resolve('wan2.2-ti2v-5b').checkpoint.repository == 'Wan-AI/Wan2.2-TI2V-5B-Diffusers'\n"
         "assert resolve('z-image-turbo').checkpoint.repository == 'Tongyi-MAI/Z-Image-Turbo'\n"
-        "forbidden = {'torch', 'diffusers', 'transformers', 'triton', 'b12x'}\n"
+        "forbidden = {'torch', 'diffusers', 'transformers', 'triton', 'flashinfer', 'b12x'}\n"
         "loaded = forbidden.intersection(sys.modules)\n"
         "assert not loaded, f'unexpected heavy imports in recipe.py: {sorted(loaded)}'\n"
     )
@@ -116,6 +118,7 @@ def test_recipe_catalog_resolution_and_parameters():
         "cosmos3-super-t2i-4step",
         "krea-2-turbo",
         "ltx-2.5",
+        "minimax-h3",
         "minimax-h3-image",
         "qwen-image-2.1-turbo",
         "qwen-image-2.1",
@@ -278,6 +281,7 @@ def test_krea2_resolves_local_diffusers_snapshot(tmp_path: Path):
                 "cosmos3-super-t2i-4step",
                 "krea-2-turbo",
                 "ltx-2.5",
+                "minimax-h3",
                 "minimax-h3-image",
                 "qwen-image-2.1-turbo",
                 "qwen-image-edit-2509",
@@ -295,6 +299,10 @@ def test_krea2_resolves_local_diffusers_snapshot(tmp_path: Path):
         (
             ["export", "ltx-2.5", "--help"],
             ("Lightricks/LTX-2.5-Diffusers", "--video-variants", "--quantization", "--vae-tiling"),
+        ),
+        (
+            ["export", "minimax-h3", "--help"],
+            ("MiniMaxAI/MiniMax-H3", "--video-variants", "--steps", "--quantization", "--attention", "--vae-tiling"),
         ),
         (
             ["export", "minimax-h3-image", "--help"],

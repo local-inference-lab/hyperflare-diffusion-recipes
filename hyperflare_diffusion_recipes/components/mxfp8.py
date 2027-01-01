@@ -301,3 +301,240 @@ def quantize_module_linears_to_mxfp8(
         )
         setattr(parent, attr, quantized)
     return len(replacements)
+
+
+_DEFAULT_FLASHINFER_MXFP8_CHUNK_ROWS = 4096
+
+
+@torch.no_grad()
+def quantize_bf16_linear_as_flashinfer_mxfp8(
+    weight: torch.Tensor,
+    *,
+    rows_per_chunk: int = _DEFAULT_FLASHINFER_MXFP8_CHUNK_ROWS,
+    core_storage: Any = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2-D BF16 CUDA weight matrix into persistent FlashInfer MXFP8 `(values, scales)`.
+
+    Requires `out_features % 128 == 0` and `in_features % 128 == 0` so each 128-row-aligned
+    chunk produces an exact contiguous slice of FlashInfer's F8_128x4 swizzled UE8M0 scale
+    layout while bounding transient conversion VRAM for large matrices.
+    """
+    import flashinfer
+
+    if (
+        weight.ndim != 2
+        or weight.dtype != torch.bfloat16
+        or not weight.is_cuda
+        or min(weight.shape) <= 0
+        or weight.shape[0] % 128 != 0
+        or weight.shape[1] % 128 != 0
+    ):
+        raise ValueError(
+            "FlashInfer MXFP8 conversion requires a 2-D BF16 CUDA matrix with 128-aligned rows and "
+            f"columns, got shape={tuple(weight.shape)} dtype={weight.dtype} device={weight.device}"
+        )
+    if type(rows_per_chunk) is not int or rows_per_chunk < 128 or rows_per_chunk % 128 != 0:
+        raise ValueError(f"rows_per_chunk must be a positive multiple of 128, got {rows_per_chunk!r}")
+    if not bool(torch.isfinite(weight).all()):
+        raise ValueError("FlashInfer MXFP8 conversion requires finite BF16 weights")
+
+    rows, cols = weight.shape
+    scale_cols = cols // 32
+    device = weight.device
+
+    if core_storage is not None and device.type == "cuda":
+        values = persistent_empty((rows, cols), torch.float8_e4m3fn, device)
+        scales = persistent_empty((rows * scale_cols,), torch.uint8, device)
+    else:
+        values = torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=device)
+        scales = torch.empty((rows * scale_cols,), dtype=torch.uint8, device=device)
+
+    for start in range(0, rows, rows_per_chunk):
+        end = min(start + rows_per_chunk, rows)
+        chunk = weight[start:end].contiguous()
+        q_vals, q_sf = flashinfer.mxfp8_quantize(chunk, is_sf_swizzled_layout=True)
+        values[start:end].copy_(q_vals)
+        scales[start * scale_cols : end * scale_cols].copy_(q_sf.view(torch.uint8).reshape(-1))
+
+    _record_tensor(values, core_storage=core_storage)
+    _record_tensor(scales, core_storage=core_storage)
+    return values, scales
+
+
+@weight_container(("weight_values", "weight_scales", "bias"))
+class FlashInferMXFP8Linear(nn.Module):
+    """Drop-in CUDA-graph-safe linear layer backed by `flashinfer.mm_mxfp8`.
+
+    Stores persistent `float8_e4m3fn[out_features, in_features]` weights and 1-D F8_128x4
+    swizzled `uint8` UE8M0 block scales alongside an optional BF16 bias. Defaults to
+    `backend="b12x"` so workspaces allocate through PyTorch's `CoreStorage`-backed CUDA
+    allocator during Heliopause core export. Exposes `forward_quantized` so sibling
+    projections sharing an input (such as Q, K, V) can quantize activations once via
+    `flashinfer.mxfp8_quantize`.
+    """
+
+    def __init__(
+        self,
+        weight_values: torch.Tensor,
+        weight_scales: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        *,
+        backend: str = "b12x",
+        core_storage: Any = None,
+    ) -> None:
+        super().__init__()
+        if weight_values.ndim != 2 or weight_values.dtype != torch.float8_e4m3fn:
+            raise ValueError(
+                f"weight_values must be 2-D float8_e4m3fn, got shape={tuple(weight_values.shape)} dtype={weight_values.dtype}"
+            )
+        if weight_scales.ndim != 1 or weight_scales.dtype != torch.uint8:
+            raise ValueError(
+                f"weight_scales must be 1-D uint8 swizzled scales, got shape={tuple(weight_scales.shape)} dtype={weight_scales.dtype}"
+            )
+        self.weight_values = weight_values
+        self.weight_scales = weight_scales
+        self.out_features = int(weight_values.shape[0])
+        self.in_features = int(weight_values.shape[1])
+        self.backend = str(backend)
+        self.core_storage = core_storage
+        if bias is not None:
+            bias_bf16 = bias.detach().to(dtype=torch.bfloat16).contiguous()
+            if core_storage is not None and weight_values.device.type == "cuda":
+                bias_dst = persistent_empty(bias_bf16.shape, torch.bfloat16, weight_values.device)
+                bias_dst.copy_(bias_bf16)
+            else:
+                bias_dst = bias_bf16.to(device=weight_values.device)
+            self.bias: nn.Parameter | None = nn.Parameter(bias_dst, requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+
+    @property
+    def weight(self) -> None:
+        """Expose `weight = None` for upstream modules checking `isinstance(layer.weight, Tensor)`."""
+        return None
+
+    @classmethod
+    def from_bf16_tensor(
+        cls,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        *,
+        device: torch.device | str,
+        backend: str = "b12x",
+        rows_per_chunk: int = _DEFAULT_FLASHINFER_MXFP8_CHUNK_ROWS,
+        core_storage: Any = None,
+    ) -> FlashInferMXFP8Linear:
+        """Quantize a CPU or CUDA BF16 weight matrix directly into persistent FlashInfer MXFP8 storage."""
+        torch_device = torch.device(device)
+        weight_cuda = weight.detach().to(device=torch_device, dtype=torch.bfloat16).contiguous()
+        values, scales = quantize_bf16_linear_as_flashinfer_mxfp8(
+            weight_cuda,
+            rows_per_chunk=rows_per_chunk,
+            core_storage=core_storage,
+        )
+        del weight_cuda
+        return cls(values, scales, bias=bias, backend=backend, core_storage=core_storage)
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        *,
+        device: torch.device | str,
+        backend: str = "b12x",
+        rows_per_chunk: int = _DEFAULT_FLASHINFER_MXFP8_CHUNK_ROWS,
+        core_storage: Any = None,
+    ) -> FlashInferMXFP8Linear:
+        """Convert an existing `nn.Linear` module to `FlashInferMXFP8Linear`."""
+        return cls.from_bf16_tensor(
+            linear.weight,
+            bias=linear.bias,
+            device=device,
+            backend=backend,
+            rows_per_chunk=rows_per_chunk,
+            core_storage=core_storage,
+        )
+
+    def numeric_tensors(self) -> tuple[torch.Tensor, ...]:
+        tensors: list[torch.Tensor] = [self.weight_values, self.weight_scales]
+        if self.bias is not None:
+            tensors.append(self.bias)
+        return tuple(tensors)
+
+    def forward_quantized(
+        self,
+        a_fp8: torch.Tensor,
+        a_sf: torch.Tensor,
+        *,
+        leading_shape: tuple[int, ...],
+        orig_dtype: torch.dtype = torch.bfloat16,
+    ) -> torch.Tensor:
+        """Execute `flashinfer.mm_mxfp8` against pre-quantized 2-D activation `(a_fp8, a_sf)`."""
+        import flashinfer
+
+        rows = int(a_fp8.shape[0])
+        out_2d = torch.empty((rows, self.out_features), dtype=torch.bfloat16, device=a_fp8.device)
+        flashinfer.mm_mxfp8(
+            a_fp8,
+            self.weight_values.T,
+            a_sf,
+            self.weight_scales,
+            out=out_2d,
+            out_dtype=torch.bfloat16,
+            backend=self.backend,
+        )
+        if self.bias is not None:
+            out_2d = out_2d + self.bias
+        out = out_2d.reshape(*leading_shape, self.out_features)
+        return out if orig_dtype == torch.bfloat16 else out.to(orig_dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        import flashinfer
+
+        if x.shape[-1] != self.in_features:
+            raise ValueError(
+                f"FlashInferMXFP8Linear expected trailing width {self.in_features}, got {tuple(x.shape)}"
+            )
+        orig_dtype = x.dtype
+        leading_shape = tuple(x.shape[:-1])
+        rows = x.numel() // self.in_features
+        x_2d = x.reshape(rows, self.in_features)
+        if x_2d.dtype != torch.bfloat16:
+            x_2d = x_2d.to(torch.bfloat16)
+        x_2d = x_2d.contiguous()
+        a_fp8, a_sf = flashinfer.mxfp8_quantize(x_2d, is_sf_swizzled_layout=True)
+        return self.forward_quantized(a_fp8, a_sf, leading_shape=leading_shape, orig_dtype=orig_dtype)
+
+
+def quantize_module_linears_to_flashinfer_mxfp8(
+    module: nn.Module,
+    *,
+    device: torch.device | str,
+    predicate: Callable[[str, nn.Linear], bool] | None = None,
+    backend: str = "b12x",
+    rows_per_chunk: int = _DEFAULT_FLASHINFER_MXFP8_CHUNK_ROWS,
+    core_storage: Any = None,
+) -> int:
+    """Replace matching 128-aligned `nn.Linear` submodules with `FlashInferMXFP8Linear` in place."""
+    replacements: list[tuple[nn.Module, str, str, nn.Linear]] = []
+    for full_name, child in module.named_modules():
+        if not isinstance(child, nn.Linear):
+            continue
+        if child.in_features % 128 != 0 or child.out_features % 128 != 0:
+            continue
+        if predicate is not None and not predicate(full_name, child):
+            continue
+        parent_name, _, attr = full_name.rpartition(".")
+        parent = module.get_submodule(parent_name) if parent_name else module
+        replacements.append((parent, attr, full_name, child))
+
+    for parent, attr, _, linear in replacements:
+        quantized = FlashInferMXFP8Linear.from_linear(
+            linear,
+            device=device,
+            backend=backend,
+            rows_per_chunk=rows_per_chunk,
+            core_storage=core_storage,
+        )
+        setattr(parent, attr, quantized)
+    return len(replacements)

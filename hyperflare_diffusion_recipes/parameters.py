@@ -261,6 +261,7 @@ def parse_video_variants(
     min_side: int = 64,
     max_side: int = 4096,
     temporal_stride: int = 4,
+    temporal_remainder: int = 1,
     min_frames: int = 5,
     max_frames: int = 241,
 ) -> tuple[VideoVariant, ...]:
@@ -293,9 +294,10 @@ def parse_video_variants(
             raise UsageError(
                 f"video variant {variant.label} frames must lie in [{min_frames}, {max_frames}]"
             )
-        if temporal_stride > 1 and (variant.frames - 1) % temporal_stride != 0:
+        if temporal_stride > 1 and (variant.frames - temporal_remainder) % temporal_stride != 0:
             raise UsageError(
-                f"video variant {variant.label} frame count must satisfy {temporal_stride}k + 1 (stride {temporal_stride})"
+                f"video variant {variant.label} frame count must satisfy "
+                f"{temporal_stride}k + {temporal_remainder} (stride {temporal_stride})"
             )
         if variant not in seen:
             seen.add(variant)
@@ -330,6 +332,7 @@ class DiffusionVideoVariantsParameters(ParameterGroup):
     min_side: int = 64
     max_side: int = 4096
     temporal_stride: int = 4
+    temporal_remainder: int = 1
     min_frames: int = 5
     max_frames: int = 241
 
@@ -341,6 +344,7 @@ class DiffusionVideoVariantsParameters(ParameterGroup):
             min_side=self.min_side,
             max_side=self.max_side,
             temporal_stride=self.temporal_stride,
+            temporal_remainder=self.temporal_remainder,
             min_frames=self.min_frames,
             max_frames=self.max_frames,
         )

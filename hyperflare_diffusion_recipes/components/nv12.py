@@ -42,8 +42,8 @@ _BT709_CR_G = -_BT709_KG / (2.0 * (1.0 - _BT709_KR))
 _BT709_CR_B = -_BT709_KB / (2.0 * (1.0 - _BT709_KR))
 
 
-def unit_range_rgb_to_nv12_bt709_limited(video_rgb: torch.Tensor) -> torch.Tensor:
-    """Convert `[-1, 1]` RGB `(B, 3, T, H, W)` on device to BT.709 limited-range NV12 `uint8[B, T, H * 3 // 2, W]`.
+def zero_one_rgb_to_nv12_bt709_limited(video_rgb: torch.Tensor) -> torch.Tensor:
+    """Convert `[0, 1]` RGB `(B, 3, T, H, W)` on device to BT.709 limited-range NV12 `uint8[B, T, H * 3 // 2, W]`.
 
     Performs zero host-device synchronization. `H` and `W` must be positive even integers.
     For each frame, the top `H` rows hold the full-resolution luma plane `Y` in `[16, 235]`
@@ -59,7 +59,7 @@ def unit_range_rgb_to_nv12_bt709_limited(video_rgb: torch.Tensor) -> torch.Tenso
             f"NV12 conversion requires positive frames and even spatial dimensions, got T={frames}, H={height}, W={width}"
         )
 
-    unit = (video_rgb.to(torch.float32) * 0.5 + 0.5).clamp(0.0, 1.0)
+    unit = video_rgb.to(torch.float32).clamp(0.0, 1.0)
     r, g, b = unit.unbind(dim=1)
 
     y_f = 16.0 + 219.0 * (_BT709_KR * r + _BT709_KG * g + _BT709_KB * b)
@@ -76,6 +76,14 @@ def unit_range_rgb_to_nv12_bt709_limited(video_rgb: torch.Tensor) -> torch.Tenso
 
     uv_u8 = torch.stack((cb_u8, cr_u8), dim=-1).reshape(batch, frames, height // 2, width)
     return torch.cat((y_u8, uv_u8), dim=-2).contiguous()
+
+
+def unit_range_rgb_to_nv12_bt709_limited(video_rgb: torch.Tensor) -> torch.Tensor:
+    """Convert `[-1, 1]` RGB `(B, 3, T, H, W)` on device to BT.709 limited-range NV12 `uint8[B, T, H * 3 // 2, W]`.
+
+    Performs zero host-device synchronization. `H` and `W` must be positive even integers.
+    """
+    return zero_one_rgb_to_nv12_bt709_limited(video_rgb.to(torch.float32) * 0.5 + 0.5)
 
 
 def zero_kv_media_server_config(
