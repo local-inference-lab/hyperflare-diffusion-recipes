@@ -25,6 +25,7 @@ from hyperflare_diffusion_recipes.components.adapter import (
     _mxfp8_begin_to_staging,
     _mxfp8_commit_from_staging,
     parse_adapter_state_dict,
+    load_adapter_patches,
     resolve_base_views,
     resolve_recipe_key_normalizer,
 )
@@ -291,6 +292,77 @@ def test_resolve_base_views_mxfp8_paired_and_fail_closed():
         resolve_base_views(bad_width, base_views, base_allocs)
 
 
+def test_parse_adapter_metadata_alpha_fallback_and_per_module_precedence(tmp_path):
+    from safetensors.torch import save_file
+
+    tensors = {
+        "transformer_blocks.0.attn.to_q.lora_A.default.weight": torch.randn(128, 32),
+        "transformer_blocks.0.attn.to_q.lora_B.default.weight": torch.randn(64, 128),
+        "transformer_blocks.0.adaln_proj.linear.lora_A.default.weight": torch.randn(16, 32),
+        "transformer_blocks.0.adaln_proj.linear.lora_B.default.weight": torch.randn(64, 16),
+        "transformer_blocks.0.adaln_proj.linear.alpha": torch.tensor(16.0),
+    }
+    st_path = tmp_path / "turbo_lora.safetensors"
+    save_file(tensors, str(st_path), metadata={"alpha": "8", "key_format": "diffusers"})
+    patches = {p.target_key: p for p in load_adapter_patches(st_path)}
+    assert patches["transformer_blocks.0.attn.to_q"].alpha_scale == pytest.approx(8.0 / 128.0)
+    assert patches["transformer_blocks.0.adaln_proj.linear"].alpha_scale == pytest.approx(1.0)
+
+    bad_path = tmp_path / "bad_alpha.safetensors"
+    save_file(tensors, str(bad_path), metadata={"alpha": "not-a-number"})
+    with pytest.raises(UsageError, match="invalid adapter metadata alpha"):
+        load_adapter_patches(bad_path)
+
+
+def test_resolve_base_views_flashinfer_mxfp8_flat_scales():
+    base_allocs = [{"index": 0, "name": "device-0", "address": 0x800_0000_0000, "nbytes": 1 << 30}]
+    # 256 x 384 FlashInferMXFP8Linear: m_tiles = 2, k_tiles = 3, flat scales = (3072,).
+    base_views = [
+        {
+            "name": "dit.transformer_blocks[0].attn.to_q.weight_values",
+            "dtype": "float8_e4m3fn",
+            "shape": [256, 384],
+            "stride": [384, 1],
+            "allocation_name": "device-0",
+            "memory": "device",
+            "offset": 0,
+            "nbytes": 256 * 384,
+            "storage_class": "weights",
+            "packing": None,
+        },
+        {
+            "name": "dit.transformer_blocks[0].attn.to_q.weight_scales",
+            "dtype": "uint8",
+            "shape": [3072],
+            "stride": [1],
+            "allocation_name": "device-0",
+            "memory": "device",
+            "offset": 256 * 384,
+            "nbytes": 3072,
+            "storage_class": "weights",
+            "packing": None,
+        },
+    ]
+    patches = parse_adapter_state_dict({
+        "transformer_blocks.0.attn.to_q.lora_A.default.weight": torch.zeros(16, 384),
+        "transformer_blocks.0.attn.to_q.lora_B.default.weight": torch.zeros(256, 16),
+    })
+    matched = resolve_base_views(patches, base_views, base_allocs)
+    assert len(matched) == 1
+    assert matched[0].mxfp8 is not None
+    assert matched[0].mxfp8.in_features == 384
+    assert matched[0].mxfp8.padded_in_features == 384
+    assert matched[0].mxfp8.out_features == 256
+    assert matched[0].mxfp8.scale_mma_span.byte_length == 3072
+
+    bad_views = [
+        base_views[0],
+        {**base_views[1], "shape": [2048], "nbytes": 2048},
+    ]
+    with pytest.raises(UsageError, match="layout mismatch"):
+        resolve_base_views(patches, bad_views, base_allocs)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 def test_mxfp8_patch_inplace_graph_capture_and_roundtrip():
     device = torch.device("cuda:0")
@@ -348,7 +420,7 @@ def test_mxfp8_patch_inplace_graph_capture_and_roundtrip():
         expected = w0_pad.float()
         expected[:, :in_f] += 0.6 * torch.mm(b, a).float()
         rel_err = (deq[:, :in_f] - expected[:, :in_f]).norm() / expected[:, :in_f].norm()
-        assert rel_err.item() < 0.05
+        assert rel_err.item() < 0.06
         if in_f < k_pad:
             assert deq[:, in_f:].abs().max().item() == 0.0
 
@@ -397,6 +469,48 @@ def test_mxfp8_staged_multi_adapter_matches_single_requant_bit_exact():
 
     assert torch.equal(vals_staged.view(torch.uint8), vals_ref.view(torch.uint8))
     assert torch.equal(s_staged, s_ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+def test_mxfp8_stochastic_commit_unbiased_for_sub_ulp_deltas_and_exact_at_zero():
+    device = torch.device("cuda:0")
+    out_f, in_f = 2048, 2048
+    m_tiles = math.ceil(out_f / 128)
+    k_tiles = math.ceil(in_f / 128)
+    torch.manual_seed(91)
+
+    w0 = torch.randn((out_f, in_f), dtype=torch.bfloat16, device=device) * 0.045
+    vals_base = torch.zeros((out_f, in_f), dtype=torch.float8_e4m3fn, device=device)
+    s_base = torch.full((1, m_tiles, k_tiles, 32, 4, 4), 127, dtype=torch.uint8, device=device)
+    _apply_mxfp8_patch_inplace(vals_base, s_base, w0, torch.tensor([1.0], device=device), in_f)
+
+    # Zero-scale patch preserves already-quantized MXFP8 weights bit-exact in value.
+    vals_zero = vals_base.clone()
+    s_zero = s_base.clone()
+    a = torch.randn((32, in_f), dtype=torch.bfloat16, device=device) * 0.012
+    b = torch.randn((out_f, 32), dtype=torch.bfloat16, device=device) * 0.004
+    delta = torch.mm(b, a)
+    _apply_mxfp8_patch_inplace(vals_zero, s_zero, delta, torch.tensor([0.0], device=device), in_f)
+
+    w_deq0 = torch.empty((out_f, in_f), dtype=torch.float32, device=device)
+    w_deq_zero = torch.empty((out_f, in_f), dtype=torch.float32, device=device)
+    _mxfp8_begin_to_staging(vals_base, s_base, w_deq0)
+    _mxfp8_begin_to_staging(vals_zero, s_zero, w_deq_zero)
+    assert torch.equal(w_deq_zero, w_deq0)
+
+    # Sub-ULP LoRA delta (~0.6% of base weight std) retains ~1.0 projection gain under stochastic rounding
+    # instead of attenuating to ~0.3-0.5 inside the FP8 E4M3 round-to-nearest dead zone.
+    vals_patched = vals_base.clone()
+    s_patched = s_base.clone()
+    _apply_mxfp8_patch_inplace(vals_patched, s_patched, delta, torch.tensor([1.0], device=device), in_f)
+    assert not torch.isnan(vals_patched.float()).any()
+
+    w_deq1 = torch.empty((out_f, in_f), dtype=torch.float32, device=device)
+    _mxfp8_begin_to_staging(vals_patched, s_patched, w_deq1)
+    eff_delta = w_deq1 - w_deq0
+    true_delta = delta.float()
+    proj_gain = (eff_delta * true_delta).sum().item() / (true_delta * true_delta).sum().item()
+    assert 0.95 <= proj_gain <= 1.05, f"expected unbiased unit gain, got {proj_gain:.4f}"
 
 
 def test_resolve_recipe_key_normalizer_and_custom_hook():

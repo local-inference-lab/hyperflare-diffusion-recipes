@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 from typing import Any
+import zlib
 
 from ignition.errors import PreparationError, UsageError
 from ignition.preparation import contract as contract_mod
@@ -43,6 +44,8 @@ _MXFP8_ROW_TILE = 128
 _MXFP8_K_TILE = 4
 _MXFP8_VALUES_SUFFIX = ".values"
 _MXFP8_SCALE_MMA_SUFFIX = ".scale_mma"
+_MXFP8_FLASHINFER_VALUES_SUFFIX = ".weight_values"
+_MXFP8_FLASHINFER_SCALES_SUFFIX = ".weight_scales"
 _MXFP8_AUX_SUFFIXES: tuple[str, ...] = (".scale_rows", ".values_tiled")
 _MXFP8_CONTAINER_SUFFIXES: tuple[str, ...] = (".mxfp8_weight.weight", ".mxfp8_weight", ".weight")
 
@@ -225,8 +228,14 @@ def _split_adapter_tensor_key(raw_key: str) -> tuple[str, str]:
     raise UsageError(f"unsupported adapter tensor key {raw_key!r}")
 
 
-def parse_adapter_state_dict(tensors: Mapping[str, torch.Tensor]) -> list[AdapterPatch]:
+def parse_adapter_state_dict(
+    tensors: Mapping[str, torch.Tensor],
+    *,
+    default_alpha: float | None = None,
+) -> list[AdapterPatch]:
     """Parse LoRA and LoKR tensors into normalized additive patch descriptors."""
+    if default_alpha is not None and not math.isfinite(default_alpha):
+        raise UsageError(f"adapter metadata alpha must be finite, got {default_alpha!r}")
     grouped: dict[str, dict[str, torch.Tensor]] = {}
     for raw_key, tensor in sorted(tensors.items()):
         module_key, role = _split_adapter_tensor_key(raw_key)
@@ -238,7 +247,7 @@ def parse_adapter_state_dict(tensors: Mapping[str, torch.Tensor]) -> list[Adapte
     patches: list[AdapterPatch] = []
     for module_key, roles in sorted(grouped.items()):
         alpha_tensor = roles.pop("alpha", None)
-        alpha_val = float(alpha_tensor.item()) if alpha_tensor is not None else None
+        alpha_val = float(alpha_tensor.item()) if alpha_tensor is not None else default_alpha
         if alpha_val is not None and not math.isfinite(alpha_val):
             raise UsageError(f"adapter alpha for {module_key!r} must be finite")
 
@@ -416,9 +425,17 @@ def load_adapter_patches(safetensors_path: Path) -> list[AdapterPatch]:
 
     tensors: dict[str, torch.Tensor] = {}
     with safe_open(str(safetensors_path), framework="pt", device="cpu") as handle:
+        metadata = handle.metadata() or {}
         for key in handle.keys():
             tensors[key] = handle.get_tensor(key)
-    return parse_adapter_state_dict(tensors)
+    default_alpha: float | None = None
+    raw_alpha = metadata.get("alpha")
+    if raw_alpha is not None and str(raw_alpha).strip():
+        try:
+            default_alpha = float(raw_alpha)
+        except ValueError as exc:
+            raise UsageError(f"invalid adapter metadata alpha {raw_alpha!r}") from exc
+    return parse_adapter_state_dict(tensors, default_alpha=default_alpha)
 
 
 def _as_view_dict(view: PreparedWeightViewSpec | Mapping[str, Any]) -> Mapping[str, Any]:
@@ -505,7 +522,8 @@ def resolve_base_views(
     alloc_by_name = {str(a["name"]): a for a in base_allocations}
     normalized_views = [_as_view_dict(view) for view in base_views]
 
-    # Index paired MXFP8 views (`<stem>.values` + `<stem>.scale_mma`) and any auxiliary copies.
+    # Index paired MXFP8 views (`<stem>.values` + `<stem>.scale_mma`, or FlashInfer
+    # `<stem>.weight_values` + `<stem>.weight_scales`) and any auxiliary copies.
     mxfp8_groups: dict[str, dict[str, Mapping[str, Any]]] = {}
     mxfp8_aux_stems: dict[str, list[str]] = {}
     mxfp8_member_names: set[str] = set()
@@ -518,6 +536,14 @@ def resolve_base_views(
             mxfp8_member_names.add(raw_name)
         elif norm_name.endswith(_MXFP8_SCALE_MMA_SUFFIX):
             stem = norm_name[: -len(_MXFP8_SCALE_MMA_SUFFIX)]
+            mxfp8_groups.setdefault(stem, {})["scale_mma"] = view
+            mxfp8_member_names.add(raw_name)
+        elif norm_name.endswith(_MXFP8_FLASHINFER_VALUES_SUFFIX):
+            stem = norm_name[: -len(_MXFP8_FLASHINFER_VALUES_SUFFIX)]
+            mxfp8_groups.setdefault(stem, {})["values"] = view
+            mxfp8_member_names.add(raw_name)
+        elif norm_name.endswith(_MXFP8_FLASHINFER_SCALES_SUFFIX):
+            stem = norm_name[: -len(_MXFP8_FLASHINFER_SCALES_SUFFIX)]
             mxfp8_groups.setdefault(stem, {})["scale_mma"] = view
             mxfp8_member_names.add(raw_name)
         else:
@@ -721,16 +747,21 @@ def resolve_base_views(
 
         m_tiles = math.ceil(val_m / _MXFP8_ROW_TILE)
         k_tiles = math.ceil(val_k_pad / (_MXFP8_SCALE_VEC_SIZE * _MXFP8_K_TILE))
-        expected_scale_shape = (32, 4, m_tiles, 4, k_tiles, 1)
-        expected_scale_stride = (16, 4, k_tiles * 512, 1, 512, m_tiles * k_tiles * 512)
         expected_scale_bytes = m_tiles * k_tiles * 512
+        expected_b12x_shape = (32, 4, m_tiles, 4, k_tiles, 1)
+        expected_b12x_stride = (16, 4, k_tiles * 512, 1, 512, m_tiles * k_tiles * 512)
+        expected_flat_shape = (expected_scale_bytes,)
+        expected_flat_stride = (1,)
         scale_shape = tuple(int(d) for d in scale_mma_view["shape"])
         scale_stride = tuple(int(s) for s in scale_mma_view["stride"])
-        if scale_shape != expected_scale_shape or scale_stride != expected_scale_stride:
+        is_b12x_layout = scale_shape == expected_b12x_shape and scale_stride == expected_b12x_stride
+        is_flat_layout = scale_shape == expected_flat_shape and scale_stride == expected_flat_stride
+        if not (is_b12x_layout or is_flat_layout):
             raise UsageError(
-                f"MXFP8 scale_mma view {scale_name!r} layout mismatch: "
+                f"MXFP8 scale view {scale_name!r} layout mismatch: "
                 f"got shape={scale_shape} stride={scale_stride}, "
-                f"expected shape={expected_scale_shape} stride={expected_scale_stride}"
+                f"expected b12x ({expected_b12x_shape}, {expected_b12x_stride}) "
+                f"or flat F8_128x4 ({expected_flat_shape}, {expected_flat_stride})"
             )
         if scale_span.byte_length != expected_scale_bytes:
             raise UsageError(
@@ -835,44 +866,159 @@ def _mxfp8_accumulate_to_staging(
         staged_2d[:, :in_features].addcmul_(delta, adapter_scale)
 
 
+_MXFP8_COMMIT_DEFAULT_SEED = 0x5F3759DF
+_MXFP8_COMMIT_TRITON_KERNEL: Any | None = None
+
+
+def _mxfp8_commit_seed(target_key: str) -> int:
+    """Derive a deterministic 31-bit per-target stochastic-rounding seed."""
+    return (zlib.crc32(target_key.encode("utf-8")) ^ _MXFP8_COMMIT_DEFAULT_SEED) & 0x7FFFFFFF
+
+
+def _get_mxfp8_commit_sr_kernel() -> Any:
+    """Lazily construct the fused Triton MXFP8 stochastic-rounding commit kernel."""
+    global _MXFP8_COMMIT_TRITON_KERNEL
+    if _MXFP8_COMMIT_TRITON_KERNEL is not None:
+        return _MXFP8_COMMIT_TRITON_KERNEL
+
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _mxfp8_commit_sr_kernel(
+        staged_ptr,
+        values_ptr,
+        scale_ptr,
+        out_features,
+        in_features,
+        padded_in,
+        k_blocks,
+        k_tiles,
+        seed,
+        BLOCK_ROWS: tl.constexpr,
+    ):
+        pid_r = tl.program_id(0)
+        pid_kt = tl.program_id(1)
+
+        rows = pid_r * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+        row_valid = rows < out_features
+
+        kb_local = tl.arange(0, 4)
+        kb = pid_kt * 4 + kb_local
+        kb_valid = kb < k_blocks
+
+        lane = tl.arange(0, 32)
+        cols = kb[:, None] * 32 + lane[None, :]
+        col_valid = cols < in_features
+
+        offsets = rows[:, None, None] * padded_in + cols[None, :, :]
+        load_mask = row_valid[:, None, None] & col_valid[None, :, :]
+        vals = tl.load(staged_ptr + offsets, mask=load_mask, other=0.0).to(tl.float32)
+
+        # Block-32 UE8M0 scale matching b12x.quantization.mxfp8.quantize_mxfp8_rows_torch.
+        max_abs = tl.max(tl.abs(vals), axis=2)
+        safe = tl.where(max_abs > 0.0, max_abs / 448.0, 1.0)
+        exponent = tl.clamp(tl.ceil(tl.log2(safe)), -127.0, 127.0)
+        scale_u8_raw = (exponent + 127.0).to(tl.uint8)
+        scale_u8 = tl.where(
+            row_valid[:, None] & kb_valid[None, :],
+            scale_u8_raw,
+            tl.full([BLOCK_ROWS, 4], 127, tl.uint8),
+        )
+
+        # Pack F8_128x4 scale tile directly into physical (1, m_tiles, k_tiles, 32, 4, 4) layout.
+        m_tile = rows // 128
+        r_in_tile = rows % 128
+        r_hi = r_in_tile // 32
+        r_lo = r_in_tile % 32
+        scale_off = ((m_tile * k_tiles + pid_kt) * 512 + r_lo * 16 + r_hi * 4)[:, None] + kb_local[None, :]
+        tl.store(scale_ptr + scale_off, scale_u8)
+
+        # Scale into [-448, 448] and stochastically round onto the two bracketing E4M3fn codes.
+        scale_f32 = tl.exp2(exponent)
+        x = tl.clamp(vals / scale_f32[:, :, None], -448.0, 448.0)
+
+        q0_fp8 = x.to(tl.float8e4nv)
+        q0 = q0_fp8.to(tl.float32)
+        diff = x - q0
+
+        q0_u8_b = q0_fp8.to(tl.uint8, bitcast=True)
+        q0_i32 = q0_u8_b.to(tl.int32)
+        sign_bit = q0_i32 & 0x80
+        mag = q0_i32 & 0x7F
+        is_zero = mag == 0
+        nonzero_diff = diff != 0.0
+        same_sign = ((diff > 0.0) & (sign_bit == 0)) | ((diff < 0.0) & (sign_bit != 0))
+
+        q1_sign = tl.where(is_zero & (diff < 0.0), 0x80, tl.where(is_zero & (diff > 0.0), 0, sign_bit))
+        q1_mag = tl.where(
+            is_zero,
+            tl.where(nonzero_diff, 1, 0),
+            tl.where(
+                same_sign,
+                tl.minimum(mag + 1, 126),
+                tl.where(nonzero_diff, tl.maximum(mag - 1, 0), mag),
+            ),
+        )
+        q1_u8_b = (q1_sign | q1_mag).to(tl.uint8)
+        q1_fp8 = q1_u8_b.to(tl.float8e4nv, bitcast=True)
+        q1 = q1_fp8.to(tl.float32)
+
+        span = tl.abs(q1 - q0)
+        prob = tl.where(span > 0.0, tl.abs(diff) / tl.maximum(span, 1e-30), 0.0)
+
+        # Stateless deterministic 32-bit hash over (row, col, seed) -> uniform [0, 1).
+        h = (
+            rows[:, None, None].to(tl.uint32) * padded_in.to(tl.uint32) + cols[None, :, :].to(tl.uint32)
+        ) ^ seed.to(tl.uint32)
+        h = (h ^ (h >> 16)) * 0x45D9F3B
+        h = (h ^ (h >> 16)) * 0x45D9F3B
+        h = h ^ (h >> 16)
+        u = (h & 0x00FFFFFF).to(tl.float32) * (1.0 / 16777216.0)
+
+        chosen_u8 = tl.where(u < prob, q1_u8_b, q0_u8_b)
+        store_mask = row_valid[:, None, None] & (cols[None, :, :] < padded_in)
+        tl.store(values_ptr + offsets, chosen_u8, mask=store_mask)
+
+    _MXFP8_COMMIT_TRITON_KERNEL = _mxfp8_commit_sr_kernel
+    return _MXFP8_COMMIT_TRITON_KERNEL
+
+
 def _mxfp8_commit_from_staging(
     staged_2d: torch.Tensor,
     values_dst: torch.Tensor,
     scale_mma_phys_dst: torch.Tensor,
     in_features: int,
+    *,
+    seed: int = _MXFP8_COMMIT_DEFAULT_SEED,
 ) -> None:
-    """Requantize FP32 `staged_2d` in place into MXFP8 `values_dst` and `scale_mma_phys_dst`.
+    """Requantize FP32 `staged_2d` into MXFP8 `values_dst` and `scale_mma_phys_dst` in one kernel.
 
-    Matches `b12x.quantization.mxfp8.quantize_mxfp8_rows_torch` bit-for-bit.
+    Computes `b12x`-compatible block-32 UE8M0 scales in `F8_128x4` physical layout and applies
+    deterministic stochastic rounding onto the two bracketing FP8 E4M3fn grid points so sub-ULP
+    adapter deltas retain unit expected gain instead of attenuating inside the round-to-nearest
+    dead zone, with zero scratch allocations and exact preservation of untouched grid points.
     """
     out_features, padded_in = values_dst.shape
     k_blocks = padded_in // _MXFP8_SCALE_VEC_SIZE
     m_tiles = math.ceil(out_features / _MXFP8_ROW_TILE)
     k_tiles = math.ceil(k_blocks / _MXFP8_K_TILE)
-
-    if in_features < padded_in:
-        staged_2d[:, in_features:].zero_()
-    blocked = staged_2d.view(out_features, k_blocks, _MXFP8_SCALE_VEC_SIZE)
-    max_abs = torch.maximum(blocked.amax(dim=-1), -blocked.amin(dim=-1))
-    safe = torch.where(max_abs > 0.0, max_abs / _FP8_E4M3_MAX, torch.ones_like(max_abs))
-    exponent = torch.ceil(torch.log2(safe)).clamp(-127.0, 127.0)
-    scale_u8 = (exponent + 127.0).to(torch.uint8)
-    new_scale_f32 = scale_u8.view(torch.float8_e8m0fnu).to(torch.float32)
-    blocked.div_(new_scale_f32.unsqueeze(-1)).clamp_(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
-    values_dst.copy_(staged_2d)
-
-    if out_features == m_tiles * _MXFP8_ROW_TILE and k_blocks == k_tiles * _MXFP8_K_TILE:
-        packed = scale_u8.view(1, m_tiles, 4, 32, k_tiles, 4).permute(0, 1, 4, 3, 2, 5)
-    else:
-        padded_u8 = torch.full(
-            (1, m_tiles * _MXFP8_ROW_TILE, k_tiles * _MXFP8_K_TILE),
-            127,
-            dtype=torch.uint8,
-            device=values_dst.device,
-        )
-        padded_u8[0, :out_features, :k_blocks] = scale_u8
-        packed = padded_u8.view(1, m_tiles, 4, 32, k_tiles, 4).permute(0, 1, 4, 3, 2, 5)
-    scale_mma_phys_dst.copy_(packed)
+    block_rows = 4
+    grid = ((m_tiles * _MXFP8_ROW_TILE) // block_rows, k_tiles)
+    kernel = _get_mxfp8_commit_sr_kernel()
+    kernel[grid](
+        staged_2d,
+        values_dst.view(torch.uint8),
+        scale_mma_phys_dst.view(-1),
+        out_features,
+        in_features,
+        padded_in,
+        k_blocks,
+        k_tiles,
+        int(seed) & 0x7FFFFFFF,
+        BLOCK_ROWS=block_rows,
+        num_warps=4,
+    )
 
 
 def _apply_mxfp8_patch_inplace(
@@ -881,12 +1027,14 @@ def _apply_mxfp8_patch_inplace(
     delta: torch.Tensor,
     adapter_scale: torch.Tensor,
     in_features: int,
+    *,
+    seed: int = _MXFP8_COMMIT_DEFAULT_SEED,
 ) -> None:
     """Single-tensor helper executing begin + accumulate + commit via a local staging buffer."""
     staged = torch.empty(values_dst.shape, dtype=torch.float32, device=values_dst.device)
     _mxfp8_begin_to_staging(values_dst, scale_mma_phys_dst, staged)
     _mxfp8_accumulate_to_staging(staged, delta, adapter_scale, in_features)
-    _mxfp8_commit_from_staging(staged, values_dst, scale_mma_phys_dst, in_features)
+    _mxfp8_commit_from_staging(staged, values_dst, scale_mma_phys_dst, in_features, seed=seed)
 
 
 def _view_tensor_at_va(
@@ -1217,7 +1365,7 @@ def export_adapter_core(
                         with torch.cuda.use_mem_pool(storage.warmup_pool()):
                             if dense_ops:
                                 _apply_dense()
-                            for _, op_kind, (values_t, scale_phys_t, in_f), params in staged_ops:
+                            for target_key, op_kind, (values_t, scale_phys_t, in_f), params in staged_ops:
                                 assert adapter_staging is not None
                                 out_f, k_pad = values_t.shape
                                 staged_2d = adapter_staging[: out_f * k_pad].view(out_f, k_pad)
@@ -1225,7 +1373,13 @@ def export_adapter_core(
                                 delta = _compute_delta(op_kind, params)
                                 _mxfp8_accumulate_to_staging(staged_2d, delta, adapter_scale, in_f)
                                 del delta
-                                _mxfp8_commit_from_staging(staged_2d, values_t, scale_phys_t, in_f)
+                                _mxfp8_commit_from_staging(
+                                    staged_2d,
+                                    values_t,
+                                    scale_phys_t,
+                                    in_f,
+                                    seed=_mxfp8_commit_seed(target_key),
+                                )
                     capture_stream.synchronize()
                     torch.cuda.synchronize(device)
 
@@ -1281,7 +1435,13 @@ def export_adapter_core(
 
                         g_commit = torch.cuda.CUDAGraph(keep_graph=True)
                         with torch.cuda.graph(g_commit, pool=storage.graph_pool, stream=capture_stream):
-                            _mxfp8_commit_from_staging(staged_2d, values_t, scale_phys_t, in_f)
+                            _mxfp8_commit_from_staging(
+                                staged_2d,
+                                values_t,
+                                scale_phys_t,
+                                in_f,
+                                seed=_mxfp8_commit_seed(target_key),
+                            )
                         g_commit.instantiate()
                         commit_name = f"patch_commit_{idx}"
                         graphs[commit_name] = g_commit
