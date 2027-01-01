@@ -6,13 +6,15 @@ CUDA-graph-safe preparation components, and test suites for
 [Hyperflare](https://github.com/NVIDIA/hyperflare-inference) (Flare / Helios).
 Repository layout:
 
-- `hyperflare_diffusion_recipes/recipes/`: 6 model recipes across 7 checkpoints
-  (`cosmos3_super`, `cosmos3_t2i`, `minimax_h3_image`, `qwen_image_21` including
-  `qwen-image-2.1-turbo` and `qwen-image-2.1`, `qwen_image_edit`, and
-  `z_image_turbo`).
+- `hyperflare_diffusion_recipes/recipes/`: 12 model recipes across 13 checkpoints
+  (`acestep_v15`, `cosmos3_super`, `cosmos3_t2i`, `flux2_klein`, `krea2`,
+  `ltx25`, `minimax_h3`, `minimax_h3_image`, `qwen_image_21` including
+  `qwen-image-2.1-turbo` and `qwen-image-2.1`, `qwen_image_edit`, `wan22_ti2v`,
+  and `z_image_turbo`).
 - `hyperflare_diffusion_recipes/components/`: reusable CUDA-graph-safe
-  preparation components (`flow_matching`, `philox`, `preparation`,
-  `state_layout`, `mxfp8`, `omni_text`, `cosmos3_vision`).
+  preparation components (`adapter`, `flow_matching`, `nv12`, `philox`,
+  `preparation`, `qwen_vision`, `state_layout`, `mxfp8`, `nvfp4`, `omni_text`,
+  `cosmos3_vision`).
 - `hyperflare_diffusion_recipes/parameters.py`,
   `hyperflare_diffusion_recipes/cli.py`: offline-importable resolution and
   `STATE_ROWS` planning helpers, shared `DiffusionResolutionsParameters`, and

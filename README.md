@@ -13,6 +13,7 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
 | `acestep-v15-xl-turbo` | `ACE-Music/acestep-v15-xl-turbo-diffusers` | Text (+ optional lyrics) → 48 kHz stereo audio (`/v1/audio/speech`, BF16/MXFP8) | 1 | 8 (1–32) |
 | `cosmos3-super` | `nvidia/Cosmos3-Super` | Text + image → text + image (omni, MXFP8/BF16, CFG) | 1 | 35 (1–50) |
 | `cosmos3-super-t2i-4step` | `nvidia/Cosmos3-Super-Text2Image-4Step` | Text → text + image (omni, MXFP8/BF16) | 1 | 4 (fixed) |
+| `flux2-klein-4b` | `black-forest-labs/FLUX.2-klein-4B` | Text + image → image (unified T2I + 1-image edit, BF16; `--language-model-only` for T2I-only) | 1 | 4 (1–50 at export; fixed per core) |
 | `krea-2-turbo` | `krea/Krea-2-Turbo` | Text → image (BF16/MXFP8, distilled) | 1 | 8 (1–50) |
 | `ltx-2.5` | `Lightricks/LTX-2.5-Diffusers` | Text + image → video + audio (distilled, BF16/MXFP8/NVFP4) | 1 | 8 (fixed) |
 | `minimax-h3` | `MiniMaxAI/MiniMax-H3` | Text (+ optional first frame) → video + 32 kHz stereo audio (`/v1/videos`, MXFP8/BF16, `--attention {skip-sparse,trtllm,sa3}`) | 1 | 50 (1–60) |
@@ -29,7 +30,7 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
   `ignition.cli.main`.
 - `hyperflare_diffusion_recipes/components/` — reusable CUDA-graph-safe
   preparation components (`adapter`, `flow_matching`, `nv12`, `philox`,
-  `preparation`, `state_layout`, `mxfp8`, `nvfp4`, `omni_text`,
+  `preparation`, `qwen_vision`, `state_layout`, `mxfp8`, `nvfp4`, `omni_text`,
   `cosmos3_vision`).
 - `hyperflare_diffusion_recipes/parameters.py`,
   `hyperflare_diffusion_recipes/cli.py` — offline-importable resolution and
