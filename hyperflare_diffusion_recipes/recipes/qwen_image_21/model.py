@@ -50,6 +50,7 @@ import torch.nn.functional as F
 from hyperflare_diffusion_recipes.components.flow_matching import (
     FixedSigmaSchedule,
     unit_range_rgb_to_uint8_hwc,
+    unit_range_rgba_to_uint8_hwc,
 )
 from hyperflare_diffusion_recipes.recipes.qwen_image_21.recipe import (
     DEFAULT_DROP_IDX,
@@ -757,15 +758,22 @@ class QwenImage21Decoder(nn.Module):
         width: int,
         height: int,
         squeeze_batch: bool = True,
+        rgba: bool | None = None,
     ) -> None:
         super().__init__()
         self.spatial_compression_ratio = int(vae.spatial_compression_ratio)
         multiple = self.spatial_compression_ratio * 2
         if width % multiple or height % multiple:
             raise ValueError(f"canvas {width}x{height} must be divisible by {multiple}")
-        if int(vae.config.out_channels) < 3:
+        vae_out_channels = int(vae.config.out_channels)
+        if vae_out_channels < 3:
             raise ValueError(
                 f"QwenImage21Decoder requires at least 3 VAE output channels, got {vae.config.out_channels}"
+            )
+        self.output_channels = 4 if (rgba is True or (rgba is None and vae_out_channels >= 4)) else 3
+        if self.output_channels == 4 and vae_out_channels < 4:
+            raise ValueError(
+                f"QwenImage21Decoder rgba=True requires 4 VAE output channels, got {vae.config.out_channels}"
             )
         self.width = width
         self.height = height
@@ -839,8 +847,11 @@ class QwenImage21Decoder(nn.Module):
         if self.patch_size is not None:
             decoded = _unpatchify(decoded, patch_size=self.patch_size)
         decoded = torch.clamp(decoded, min=-1.0, max=1.0)
-        rgb = decoded[:, :3, 0]
-        hwc = unit_range_rgb_to_uint8_hwc(rgb, round_nearest=True)
+        pixels = decoded[:, : self.output_channels, 0]
+        if self.output_channels == 4:
+            hwc = unit_range_rgba_to_uint8_hwc(pixels, round_nearest=True)
+        else:
+            hwc = unit_range_rgb_to_uint8_hwc(pixels, round_nearest=True)
         if self.squeeze_batch and hwc.shape[0] == 1:
             return hwc.squeeze(0).contiguous()
         return hwc

@@ -153,7 +153,10 @@ class DiffusionExecutionBuffers:
         resolutions: Sequence[DiffusionResolutionSpec],
         device: torch.device,
         core_storage: Any = None,
+        output_channels: int = 3,
     ) -> DiffusionExecutionBuffers:
+        if output_channels not in (3, 4):
+            raise ValueError(f"output_channels must be 3 or 4, got {output_channels}")
         slots = request_capacity(max_active)
         state_rows = 1 + slots
         arena = DiffusionStateArena.allocate(
@@ -168,7 +171,7 @@ class DiffusionExecutionBuffers:
             return torch.zeros(shape, dtype=dtype, device=device)
 
         rgb_outputs = {
-            spec.output_buffer_name: zeros((1, spec.height, spec.width, 3), torch.uint8)
+            spec.output_buffer_name: zeros((1, spec.height, spec.width, output_channels), torch.uint8)
             for spec in resolutions
         }
         return cls(
@@ -719,6 +722,7 @@ def prepare_diffusion_model(
     prompt_shape: tuple[int, ...] | None = None,
     zero_ranges_extra: Sequence[torch.Tensor] = (),
     rebuild_weights: Any = None,
+    output_channels: int = 3,
 ) -> PreparedModel:
     """Capture `ENCODE`, `DENOISE`, and `DECODE` CUDA graphs and assemble a `PreparedModel`.
 
@@ -758,6 +762,7 @@ def prepare_diffusion_model(
         resolutions=resolutions,
         device=torch_device,
         core_storage=core_storage,
+        output_channels=output_channels,
     )
 
     # Group resolutions sharing patch_tokens so one DENOISE graph serves every matching aspect ratio.
@@ -835,7 +840,7 @@ def prepare_diffusion_model(
         graph_outputs[name] = [
             contract_lib.output_binding(
                 spec.output_buffer_name,
-                pb.IMAGE_RGB_U8,
+                pb.IMAGE_RGBA_U8 if output_channels == 4 else pb.IMAGE_RGB_U8,
                 default_variant=(index == 0),
             )
         ]
