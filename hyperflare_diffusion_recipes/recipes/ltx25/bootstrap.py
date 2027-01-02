@@ -119,6 +119,7 @@ from hyperflare_diffusion_recipes.recipes.ltx25.recipe import (
     MAX_TEXT_SEQ_LEN,
     NVENC_RESERVE_BYTES,
     RECIPE,
+    REFINEMENT_SIGMAS,
     VIDEO_FPS,
     VISION_FEATURES_PER_REQUEST,
     VISION_MAX_IMAGE_SIZE,
@@ -130,6 +131,11 @@ from hyperflare_diffusion_recipes.recipes.ltx25.recipe import (
     VISION_SPATIAL_MERGE_SIZE,
     video_variant_audio_samples,
     video_variant_audio_tokens,
+)
+from hyperflare_diffusion_recipes.recipes.ltx25.refinement import (
+    UPSAMPLER_SHA256,
+    LatentRefinement,
+    load_upsampler,
 )
 
 # Register checkpoint-stored module buffers on Gemma4 text layers, LTX2 VAEs, and
@@ -409,6 +415,7 @@ def declare_ltx25_weights(
     audio_vae: nn.Module,
     vocoder: nn.Module,
     *,
+    upsampler: nn.Module | None = None,
     include_vae_encoder: bool = True,
 ) -> WeightDeclaration:
     """Declare semantic prepared-weight groups for LTX-2.5 Gemma4, Connectors, DiT, VAEs, and Vocoder."""
@@ -456,6 +463,9 @@ def declare_ltx25_weights(
             components[f"dit.{opt_dit_attr}"] = "transformer"
     if include_vae_encoder and getattr(vae, "encoder", None) is not None:
         components["vae.encoder"] = "vae"
+    if upsampler is not None:
+        roots["upsampler"] = upsampler
+        components["upsampler"] = "upsampler"
     return declare_weights(roots, components=components, layers=("layers", "transformer_blocks"))
 
 
@@ -833,6 +843,7 @@ class _LTX25DenoiseForward(nn.Module):
         denoiser: LTX25Denoiser,
         buffers: _LTX25ExecutionBuffers,
         *,
+        two_stage: bool,
         video_tokens: int,
         video_patch_dim: int,
         max_video_tokens: int,
@@ -843,6 +854,7 @@ class _LTX25DenoiseForward(nn.Module):
     ) -> None:
         super().__init__()
         self.denoiser = denoiser
+        self.two_stage = two_stage
         self.exec_buffers = buffers
         self.video_tokens = int(video_tokens)
         self.video_patch_dim = int(video_patch_dim)
@@ -913,6 +925,10 @@ class _LTX25DenoiseForward(nn.Module):
         cur_v = torch.where(is_first, init_v, full_v_latents[:, : self.video_tokens])
         cur_a = torch.where(is_first, init_a, full_a_latents[:, : self.audio_tokens])
 
+        width, height = b.image_width[:1], b.image_height[:1]
+        if self.two_stage:
+            width, height = width // 2, height // 2
+            ref_first = ref_first[:, -self.denoiser.max_spatial_patches :]
         next_v, next_a = self.denoiser(
             cur_v,
             cur_a,
@@ -922,8 +938,8 @@ class _LTX25DenoiseForward(nn.Module):
             a_prompt,
             p_mask,
             step_index,
-            b.image_width[:1],
-            b.image_height[:1],
+            width,
+            height,
             b.video_frames[:1],
         )
 
@@ -955,6 +971,7 @@ class _LTX25DecodeForward(nn.Module):
     def __init__(
         self,
         decoder: LTX25AudioVideoDecoder,
+        refinement: LatentRefinement | None,
         buffers: _LTX25ExecutionBuffers,
         *,
         variant: VideoVariant,
@@ -966,6 +983,7 @@ class _LTX25DecodeForward(nn.Module):
     ) -> None:
         super().__init__()
         self.decoder = decoder
+        self.refinement = refinement
         self.exec_buffers = buffers
         self.variant = variant
         self.video_tokens = int(decoder.video_tokens)
@@ -999,12 +1017,32 @@ class _LTX25DecodeForward(nn.Module):
         b.arena.gather_region("ref_first_frame", safe_state_rows, ref_first)
         b.arena.gather_region("has_ref_image", safe_state_rows, has_ref)
 
-        nv12, pcm = self.decoder(
-            full_v[:, : self.video_tokens],
-            full_a[:, : self.audio_tokens],
-            ref_first,
-            has_ref,
-        )
+        audio = full_a[:, : self.audio_tokens]
+        if self.refinement is None:
+            video = full_v[:, : self.video_tokens]
+        else:
+            def gather(name: str, dtype: torch.dtype) -> torch.Tensor:
+                shape = b.arena.layout.region(name).shape
+                value = torch.empty((1, *shape), dtype=dtype, device=device)
+                b.arena.gather_region(name, safe_state_rows, value)
+                return value
+
+            ref_first = ref_first[:, : self.decoder.f0_tokens]
+            video, audio = self.refinement(
+                self.decoder,
+                full_v[:, : self.video_tokens // 4],
+                audio,
+                ref_first,
+                has_ref.reshape(1),
+                gather("seed", torch.int64).reshape(1),
+                gather("prompt_embeds", self.prompt_dtype),
+                gather("audio_prompt_embeds", self.prompt_dtype),
+                gather("prompt_attention_mask", torch.int32),
+                b.image_width[:1],
+                b.image_height[:1],
+                b.video_frames[:1],
+            )
+        nv12, pcm = self.decoder(video, audio, ref_first, has_ref)
         self.nv12_output.copy_(nv12)
         self.pcm_output.copy_(pcm)
 
@@ -1036,6 +1074,7 @@ def _ltx25_identity(
     text_buckets: Sequence[int],
     steps: int,
     audio_sample_rate: int,
+    two_stage: bool = False,
 ) -> str:
     payload = json.dumps(
         {
@@ -1049,6 +1088,7 @@ def _ltx25_identity(
             "steps": int(steps),
             "sigmas": list(DISTILLED_SIGMA_VALUES),
             "contract": "ltx-2.5-distilled.v1",
+            **({"refinement_sigmas": REFINEMENT_SIGMAS, "spatial_upscaler": UPSAMPLER_SHA256} if two_stage else {}),
         },
         sort_keys=True,
     )
@@ -1089,6 +1129,7 @@ def prepare_from_modules(
     max_text_seq_len: int = MAX_TEXT_SEQ_LEN,
     mxfp8_pool: MXFP8WorkspacePool | None = None,
     nvfp4_pool: NVFP4WorkspacePool | None = None,
+    upsampler: nn.Module | None = None,
     already_materialized: bool = False,
     progress: Any = None,
 ) -> PreparedModel:
@@ -1151,8 +1192,18 @@ def prepare_from_modules(
     resolved_text_buckets = tuple(sorted(set(int(b) for b in text_buckets)))
     max_input_tokens = resolved_text_buckets[-1]
     resolved_patch_caps = tuple(sorted(set(int(c) for c in patch_capacities))) if enable_vision else ()
-    max_video_tokens = max(_v_toks(v) for v in variants)
+    if params.two_stage != (upsampler is not None):
+        raise ValueError("--two-stage and the spatial upsampler must be supplied together")
+    if params.two_stage and (v_spatial, v_temporal, tr_patch_size, tr_patch_size_t) != (32, 8, 1, 1):
+        raise ValueError("LTX-2.5 spatial upsampling requires 32×8 VAE compression and unit transformer patches")
+
+    def denoise_variant(v: VideoVariant) -> VideoVariant:
+        return VideoVariant(v.width // 2, v.height // 2, v.frames) if params.two_stage else v
+
+    max_video_tokens = max(_v_toks(denoise_variant(v)) for v in variants)
     max_spatial_patches = max(_v_f0_toks(v) for v in variants)
+    denoise_patches = max(_v_f0_toks(denoise_variant(v)) for v in variants)
+    reference_tokens = max_spatial_patches + denoise_patches if params.two_stage else max_spatial_patches
     max_audio_tokens = max(_a_toks(v) for v in variants)
 
     unique_canvases: list[tuple[int, int]] = []
@@ -1201,6 +1252,9 @@ def prepare_from_modules(
             _move_module_persistent(media_mod, device=torch_device, core_storage=core_storage)
         gc.collect()
 
+    if upsampler is not None:
+        upsampler.eval()
+        _move_module_persistent(upsampler, device=torch_device, core_storage=core_storage)
     language_model.eval()
     connectors.eval()
     transformer.eval()
@@ -1214,6 +1268,7 @@ def prepare_from_modules(
         dit_rows = (
             {max_text_seq_len}
             | {_v_toks(v) for v in variants}
+            | {_v_toks(denoise_variant(v)) for v in variants}
             | {_a_toks(v) for v in variants}
         )
         _warmup_quantized_linears(transformer, tuple(dit_rows), torch_device)
@@ -1243,7 +1298,7 @@ def prepare_from_modules(
             ("audio_prompt_embeds", (max_text_seq_len, audio_text_dim), config.dtype),
             ("prompt_attention_mask", (max_text_seq_len,), torch.int32),
             ("audio_latents", (max_audio_tokens, audio_patch_dim), torch.float32),
-            ("ref_first_frame", (max_spatial_patches, video_patch_dim), config.dtype),
+            ("ref_first_frame", (reference_tokens, video_patch_dim), config.dtype),
             ("has_ref_image", (1,), torch.int32),
         ),
     )
@@ -1267,7 +1322,7 @@ def prepare_from_modules(
             feature_slots=image_slots,
             request_slots=slots,
             canvases=unique_canvases,
-            max_spatial_patches=max_spatial_patches,
+            max_spatial_patches=reference_tokens,
             device=torch_device,
             dtype=config.dtype,
             packed_latent_dim=video_patch_dim,
@@ -1323,6 +1378,7 @@ def prepare_from_modules(
         vision_encoders = {
             cap: LTX25VisionEncoder(
                 vae,
+                two_stage=params.two_stage,
                 patch_capacity=cap,
                 canvases=unique_canvases,
                 max_spatial_patches=max_spatial_patches,
@@ -1332,12 +1388,12 @@ def prepare_from_modules(
             for cap in resolved_patch_caps
         }
 
-    denoise_modules: dict[int, LTX25Denoiser] = {
-        ptoks: LTX25Denoiser(
+    def make_denoiser(group: Sequence[VideoVariant], sigmas: Sequence[float], patches: int) -> LTX25Denoiser:
+        return LTX25Denoiser(
             transformer,
             variants=group,
-            max_spatial_patches=max_spatial_patches,
-            sigmas=DISTILLED_SIGMA_VALUES,
+            max_spatial_patches=patches,
+            sigmas=sigmas,
             num_train_timesteps=num_train_timesteps,
             vae_spatial_compression=v_spatial,
             vae_temporal_compression=v_temporal,
@@ -1346,6 +1402,10 @@ def prepare_from_modules(
             audio_hop_length=a_hop,
             audio_temporal_compression=a_tcomp,
         ).to(torch_device).eval()
+
+    # Both graphs retain the output profile key so the scheduler can pair denoise and decode.
+    denoise_modules = {
+        ptoks: make_denoiser([denoise_variant(v) for v in group], DISTILLED_SIGMA_VALUES, denoise_patches)
         for ptoks, group in variants_by_profile.items()
     }
     decode_modules: dict[str, LTX25AudioVideoDecoder] = {
@@ -1394,7 +1454,7 @@ def prepare_from_modules(
             token_capacity=bucket,
             features_per_request=features_per_request,
             canvases=unique_canvases,
-            max_spatial_patches=max_spatial_patches,
+            max_spatial_patches=reference_tokens,
             video_patch_dim=video_patch_dim,
             prompt_dtype=config.dtype,
         )
@@ -1410,6 +1470,7 @@ def prepare_from_modules(
         forwards[name] = _LTX25DenoiseForward(
             denoise_mod,
             buffers,
+            two_stage=params.two_stage,
             video_tokens=denoise_mod.video_tokens,
             video_patch_dim=video_patch_dim,
             max_video_tokens=max_video_tokens,
@@ -1434,8 +1495,13 @@ def prepare_from_modules(
         dec_mod = decode_modules[v.label]
         profile_toks = dec_mod.video_tokens + dec_mod.audio_tokens
         decode_variants[name] = v
+        refinement = None
+        if upsampler is not None:
+            high = make_denoiser((v,), REFINEMENT_SIGMAS, dec_mod.f0_tokens)
+            refinement = LatentRefinement(high, upsampler, video_patch_dim, audio_patch_dim, torch_device)
         forwards[name] = _LTX25DecodeForward(
             dec_mod,
+            refinement,
             buffers,
             variant=v,
             max_video_tokens=max_video_tokens,
@@ -1669,6 +1735,7 @@ def prepare_from_modules(
         text_buckets=resolved_text_buckets,
         steps=FIXED_DISTILLED_STEPS,
         audio_sample_rate=out_audio_sr,
+        two_stage=params.two_stage,
     )
     server_config = zero_kv_media_server_config(
         model_id=model_id,
@@ -1720,6 +1787,7 @@ def prepare_from_modules(
         vae,
         audio_vae,
         vocoder,
+        upsampler=upsampler,
         include_vae_encoder=enable_vision,
     )
 
@@ -1775,6 +1843,7 @@ def prepare(
     """Load `Lightricks/LTX-2.5-Diffusers` from `snapshot` with bounded streaming quantization."""
     snapshot_path = Path(snapshot)
     params = config.parameters
+    upsampler = load_upsampler(snapshot_path) if params.two_stage else None
     enable_vision = not params.vision.language_model_only
     torch_device = torch.device("cuda", config.device)
     torch.cuda.set_device(torch_device)
@@ -1893,6 +1962,7 @@ def prepare(
         scheduler_config=scheduler_config,
         mxfp8_pool=mxfp8_pool,
         nvfp4_pool=nvfp4_pool,
+        upsampler=upsampler,
         already_materialized=True,
         progress=progress,
     )

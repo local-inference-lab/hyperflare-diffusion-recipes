@@ -65,6 +65,37 @@ GPU and native serving tests require a CUDA device, a `flare` binary on `PATH`
 (or set via `FLARE_BIN`), and the test opt-in environment variables checked in
 each suite.
 
+### LTX-2.5 two-stage MXFP8 export
+
+The default LTX-2.5 recipe denoises at the output resolution. For two-stage
+rendering, cache the optional BF16 spatial upsampler in the same Hugging Face
+Hub cache as the distilled checkpoint. The example uses the default
+`paths.hub_cache` and requires access to `Lightricks/LTX-2.5-Diffusers`.
+
+```sh
+.venv/bin/hf download Lightricks/LTX-2.5-Diffusers \
+  latent_upsampler/diffusion_pytorch_model.safetensors \
+  --revision 6c8059af7e66620e0c6bab3237cd591e2fdf61b7 \
+  --cache-dir "$HOME/.cache/huggingface/hub"
+.venv/bin/ignition-diffusion export ltx-2.5 --gpus 0 --max-concurrency 1 \
+  --quantization mxfp8 --two-stage --vae-tiling \
+  --video-variants 1280x704x49,1280x704x121
+```
+
+The upsampler adds about 950 MiB of weights. Both output dimensions must
+be divisible by 64. The preparation budget covers up to 901,120 pixels per
+frame and 121 frames. Specify the variants explicitly because the default
+catalog includes 480-pixel sides.
+
+The eight scheduled iterations run at half width and height. For image
+input, the vision graph encodes the reference at both resolutions. The
+decode graph upsamples the video latents, adds seeded noise to both streams
+and runs three joint refinement steps at output resolution before producing
+NV12 video and stereo PCM. These steps change the sampled motion and framing.
+The API still takes eight steps. Progress can stay at 99% during decode,
+and cancelling a request can leave its decode graph running. Wait for
+`completed` before retrieving the video.
+
 ## Licensing and contributions
 
 Project code is licensed under the [Apache License 2.0](LICENSE). Contributions

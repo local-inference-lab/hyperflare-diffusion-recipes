@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from fnmatch import fnmatch
 import json
 from pathlib import Path
@@ -14,12 +15,13 @@ from diffusers.models.autoencoders.autoencoder_kl_ltx2 import AutoencoderKLLTX2V
 from diffusers.models.autoencoders.autoencoder_kl_ltx2_audio import AutoencoderKLLTX2Audio
 from diffusers.models.autoencoders.vocoder_ltx2 import LTX2VocoderWithBWE
 from diffusers.models.condition_embedders import LTX2TextConnectors
+from diffusers.models.latent_upscaler.latent_upscaler_ltx2 import LTX2LatentUpsamplerModel
 from diffusers.models.transformers.transformer_ltx2 import LTX2VideoTransformer3DModel
 from diffusers.pipelines.ltx2.utils import (
     DISTILLED_SIGMA_VALUES as UPSTREAM_DISTILLED_SIGMA_VALUES,
 )
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, VisionParameters
+from ignition.parameters import ParameterContext, ParameterScope, VisionParameters
 from ignition.preparation import runtime_core_pb2 as pb
 from ignition.preparation.rebuild_manifest import (
     MODULE_BUFFER_FIELDS,
@@ -53,6 +55,7 @@ from hyperflare_diffusion_recipes.components.nvfp4 import (
     NVFP4WorkspacePool,
     quantize_module_linears_to_nvfp4,
 )
+from hyperflare_diffusion_recipes.components.philox import philox_normal
 from hyperflare_diffusion_recipes.components.preparation import (
     STATUS_ERROR,
     STATUS_FINISHED,
@@ -67,6 +70,7 @@ from hyperflare_diffusion_recipes.parameters import (
 from hyperflare_diffusion_recipes.recipes import resolve
 from hyperflare_diffusion_recipes.recipes.ltx25.bootstrap import (
     PreparationConfig,
+    _ltx25_identity,
     extract_ltx25_token_ids,
     prepare_from_modules,
     prepare_ltx25_frontend_and_assets,
@@ -97,12 +101,15 @@ from hyperflare_diffusion_recipes.recipes.ltx25.recipe import (
     LTX25Parameters,
     NVENC_RESERVE_BYTES,
     RECIPE,
+    REFINEMENT_SIGMAS,
+    UPSAMPLER_DEVICE_BYTES,
     VIDEO_FPS,
     video_variant_audio_samples,
     video_variant_audio_tokens,
     video_variant_profile_tokens,
     video_variant_video_tokens,
 )
+from hyperflare_diffusion_recipes.recipes.ltx25.refinement import LatentRefinement, load_upsampler
 
 
 def _build_synthetic_gemma4_tokenizer_dir(root: Path) -> Path:
@@ -431,6 +438,48 @@ def test_ltx25_recipe_parameters_allow_patterns_and_memory_budgets():
         bad_temporal.validate(ctx)
 
 
+def test_two_stage_planning_and_core_identity(tmp_path: Path):
+    model = resolve("ltx-2.5")
+    direct = replace(
+        RECIPE.parameters, quantization="mxfp8",
+        video_variants=replace(RECIPE.parameters.video_variants, catalog="1280x704x49,1280x704x121"),
+    )
+    staged = replace(direct, two_stage=True)
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=model.checkpoint, root=staged)
+    staged.validate(ctx)
+    assert not direct.two_stage
+    manifest = staged.manifest_parameters(ctx)
+    assert ("two_stage", ParameterScope.COMBINE, True) in manifest
+    assert direct.from_manifest({k: value for k, _, value in manifest}).two_stage
+    assert "--two-stage" in staged.reproduction_args(ctx)
+    assert "--two-stage" not in direct.reproduction_args(ctx)
+    assert staged.adjust_weights_bytes(0, ctx) == direct.adjust_weights_bytes(0, ctx) + UPSAMPLER_DEVICE_BYTES
+    costs = staged.adjust_rank_costs(RECIPE.ranks[1], ctx)
+    assert costs.graph_bytes >= 10 << 30
+    assert costs.vision_slot_bytes >= RECIPE.ranks[1].vision_slot_bytes + 1100 * 128 * 2
+    assert costs.state_row_bytes == 14_736_384  # 3,520 coarse tokens, 126 audio tokens, 1,100 reference tokens.
+
+    settings = dict(
+        model_id=LTX25_REPOSITORY, variants=staged.video_variants.parsed(), quantization="mxfp8",
+        vae_tiling=True, enable_vision=True, patch_capacities=(16,), text_buckets=(32,),
+        steps=FIXED_DISTILLED_STEPS, audio_sample_rate=AUDIO_OUTPUT_SAMPLE_RATE,
+    )
+    assert _ltx25_identity(**settings) == _ltx25_identity(**settings, two_stage=False)
+    assert _ltx25_identity(**settings) != _ltx25_identity(**settings, two_stage=True)
+    for quantization in ("bf16", "nvfp4"):
+        with pytest.raises(UsageError, match="--quantization mxfp8"):
+            replace(staged, quantization=quantization).validate(ctx)
+    for catalog, reason in (("832x480x49", "divisible"), ("1280x704x129", "budgeted"), ("1280x768x49", "budgeted")):
+        with pytest.raises(UsageError, match=reason):
+            replace(staged, video_variants=replace(staged.video_variants, catalog=catalog)).validate(ctx)
+    with pytest.raises(FileNotFoundError, match="latent_upsampler"):
+        load_upsampler(tmp_path)
+    (tmp_path / "latent_upsampler").mkdir()
+    (tmp_path / "latent_upsampler/diffusion_pytorch_model.safetensors").write_bytes(b"incomplete")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        load_upsampler(tmp_path)
+
+
 def test_ltx25_jinja_chat_template_and_frontend_assets(tmp_path: Path):
     env = Environment()
     tmpl = env.from_string(LTX25_CHAT_TEMPLATE)
@@ -558,7 +607,8 @@ def test_ltx25_prune_and_text_encoder_matches_gemma4_and_connectors():
         assert torch.equal(i2v_m, ref_m.to(torch.int32))
 
 
-def test_ltx25_denoiser_matches_diffusers_t2v_and_i2v_loops():
+@pytest.mark.parametrize("sigmas", [DISTILLED_SIGMA_VALUES, REFINEMENT_SIGMAS])
+def test_ltx25_denoiser_matches_diffusers_t2v_and_i2v_loops(sigmas):
     _, _, transformer, _, _, _ = _build_tiny_ltx25_modules(
         dtype=torch.float32,
         include_gemma_vision=False,
@@ -571,7 +621,7 @@ def test_ltx25_denoiser_matches_diffusers_t2v_and_i2v_loops():
         transformer,
         variants=variants,
         max_spatial_patches=8,
-        sigmas=DISTILLED_SIGMA_VALUES,
+        sigmas=sigmas,
     ).eval()
     assert denoiser.video_tokens == 16
     assert denoiser.audio_tokens == 9
@@ -592,8 +642,8 @@ def test_ltx25_denoiser_matches_diffusers_t2v_and_i2v_loops():
         for has_ref in (0, 1):
             v_sched = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, use_dynamic_shifting=False)
             a_sched = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, use_dynamic_shifting=False)
-            v_sched.set_timesteps(sigmas=list(DISTILLED_SIGMA_VALUES), device="cpu")
-            a_sched.set_timesteps(sigmas=list(DISTILLED_SIGMA_VALUES), device="cpu")
+            v_sched.set_timesteps(sigmas=list(sigmas), device="cpu")
+            a_sched.set_timesteps(sigmas=list(sigmas), device="cpu")
             v_ours = torch.randn((1, 16, 16), dtype=torch.float32)
             a_ours = torch.randn((1, 9, 32), dtype=torch.float32)
             v_ref = v_ours.clone()
@@ -602,7 +652,7 @@ def test_ltx25_denoiser_matches_diffusers_t2v_and_i2v_loops():
                 v_ref[:, :f0_tokens] = ref_first
 
             with torch.no_grad():
-                for step_idx in range(FIXED_DISTILLED_STEPS):
+                for step_idx in range(len(sigmas)):
                     t_val = v_sched.timesteps[step_idx].reshape(1)
                     v_t = t_val.expand(1, 16).clone()
                     if has_ref:
@@ -642,6 +692,49 @@ def test_ltx25_denoiser_matches_diffusers_t2v_and_i2v_loops():
                     )
                     assert torch.allclose(v_ours, v_ref, atol=1e-5, rtol=0.0)
                     assert torch.allclose(a_ours, a_ref, atol=1e-5, rtol=0.0)
+
+
+def _tiny_upsampler() -> LTX2LatentUpsamplerModel:
+    return LTX2LatentUpsamplerModel(
+        in_channels=16, mid_channels=32, num_blocks_per_stage=1, use_rational_resampler=False
+    ).to(dtype=torch.bfloat16).eval()
+
+
+@torch.no_grad()
+def test_joint_refinement_matches_eager_upsampling_and_independent_noise():
+    _, _, transformer, vae, audio_vae, vocoder = _build_tiny_ltx25_modules(
+        dtype=torch.float32, include_gemma_vision=False
+    )
+    variant = VideoVariant(128, 64, 9)
+    decoder = LTX25AudioVideoDecoder(vae, audio_vae, vocoder, variant=variant, fps=VIDEO_FPS).eval()
+    denoiser = LTX25Denoiser(
+        transformer, variants=(variant,), max_spatial_patches=8, sigmas=REFINEMENT_SIGMAS,
+    ).eval()
+    upsampler = _tiny_upsampler()
+    stage = LatentRefinement(denoiser, upsampler, 16, 32, torch.device("cpu"))
+    vae.latents_mean.fill_(0.25)
+    vae.latents_std.fill_(1.5)
+    decoder.scaling_factor = 0.75
+    coarse = torch.randn(1, 4, 16)
+    audio = torch.randn(1, 9, 32)
+    ref = torch.randn(1, 8, 16)
+    prompt = (torch.randn(1, 12, 128), torch.randn(1, 12, 128), torch.ones(1, 12, dtype=torch.int32))
+    dims = tuple(torch.tensor([n], dtype=torch.int32) for n in (128, 64, 9))
+    seed = torch.tensor([8123])
+    raw = coarse.transpose(1, 2).reshape(1, 16, 2, 1, 2) * 2 + 0.25
+    normalized = (upsampler(raw.bfloat16()).float() - 0.25) / 2
+    expected = normalized.flatten(2).transpose(1, 2)
+    torch.testing.assert_close(stage.upscale(decoder, coarse), expected)
+    assert REFINEMENT_SIGMAS == (0.85, 0.725, 0.421875)
+    for conditioned in (0, 1):
+        has_ref = torch.tensor([conditioned], dtype=torch.int32)
+        video_ref = 0.15 * expected + 0.85 * philox_normal(expected.shape, seed, subsequence=2)
+        audio_ref = 0.15 * audio + 0.85 * philox_normal(audio.shape, seed, subsequence=3)
+        for step in range(3):
+            video_ref, audio_ref = denoiser(video_ref, audio_ref, ref, has_ref, *prompt, step, *dims)
+        video_out, audio_out = stage(decoder, coarse, audio, ref, has_ref, seed, *prompt, *dims)
+        torch.testing.assert_close(video_out, video_ref)
+        torch.testing.assert_close(audio_out, audio_ref)
 
 
 def test_ltx25_audio_video_decoder_matches_diffusers_vaes_and_vocoder():
@@ -776,7 +869,7 @@ def test_nvfp4_linear_parity_cuda_graph_zero_sync_and_declared_views():
     assert torch.equal(g_b, out_b)
 
 
-def _expected_ltx25_weight_tensors(prepared) -> tuple[dict[str, torch.Tensor], set[int]]:
+def _expected_ltx25_weight_tensors(prepared, upsampler=None) -> tuple[dict[str, torch.Tensor], set[int]]:
     """Collect every expected live weight/buffer pointer and workspace scratch pointer from `prepared.resources`."""
     (
         buffers,
@@ -799,6 +892,7 @@ def _expected_ltx25_weight_tensors(prepared) -> tuple[dict[str, torch.Tensor], s
         ("vae", vae),
         ("audio_vae", audio_vae),
         ("vocoder", vocoder),
+        *([("upsampler", upsampler)] if upsampler is not None else []),
     ):
         for sub_name, sub in root_mod.named_modules():
             prefix = f"{root_name}.{sub_name}" if sub_name else root_name
@@ -837,18 +931,20 @@ def _expected_ltx25_weight_tensors(prepared) -> tuple[dict[str, torch.Tensor], s
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required for LTX-2.5 graph capture")
 @pytest.mark.parametrize(
-    ("quantization", "vae_tiling"),
+    ("quantization", "vae_tiling", "two_stage"),
     [
-        ("bf16", False),
-        ("mxfp8", False),
-        ("nvfp4", False),
-        ("nvfp4", True),
+        ("bf16", False, False),
+        ("mxfp8", False, False),
+        ("mxfp8", True, True),
+        ("nvfp4", False, False),
+        ("nvfp4", True, False),
     ],
 )
 def test_ltx25_cuda_graph_prepare_replay_zero_sync_and_coemitted_outputs(
     tmp_path: Path,
     quantization: str,
     vae_tiling: bool,
+    two_stage: bool,
 ):
     if quantization in ("mxfp8", "nvfp4"):
         major, _ = torch.cuda.get_device_capability(0)
@@ -874,11 +970,14 @@ def test_ltx25_cuda_graph_prepare_replay_zero_sync_and_coemitted_outputs(
         steps=FIXED_DISTILLED_STEPS,
         quantization=quantization,
         vae_tiling=vae_tiling,
+        two_stage=two_stage,
         max_concurrency=2,
         vision=VisionParameters(),
     )
     cfg = PreparationConfig(parameters=params, retain_graphs=True)
+    upsampler = _tiny_upsampler() if two_stage else None
     prepared = prepare_from_modules(
+        upsampler=upsampler,
         text_encoder=text_encoder,
         connectors=connectors,
         transformer=transformer,
@@ -913,6 +1012,9 @@ def test_ltx25_cuda_graph_prepare_replay_zero_sync_and_coemitted_outputs(
     # 2. Aspect-ratio consolidation + co-emitted VIDEO_NV12_U8 & AUDIO_PCM_F32 contract.
     # 128x64x9 and 64x128x9 both have 16 video tokens + 9 audio tokens = 25 joint tokens -> one denoise_b1_p25 graph.
     assert "denoise_b1_p25" in prepared.graphs
+    assert prepared.forwards["denoise_b1_p25"].video_tokens == (4 if two_stage else 16)
+    if two_stage:
+        assert prepared.forwards["decode_b1_128x64x9"].refinement.denoiser.num_steps == 3
     assert len([name for name in prepared.graphs if name.startswith("denoise_")]) == 1
     assert "decode_b1_128x64x9" in prepared.graphs
     assert "decode_b1_64x128x9" in prepared.graphs
@@ -961,7 +1063,7 @@ def test_ltx25_cuda_graph_prepare_replay_zero_sync_and_coemitted_outputs(
     assert len(names) == len(set(names))
     assert len(addrs) == len(set(addrs))
 
-    expected_weights, excluded_ptrs = _expected_ltx25_weight_tensors(prepared)
+    expected_weights, excluded_ptrs = _expected_ltx25_weight_tensors(prepared, upsampler)
     addr_set = set(addrs)
     missing = [k for k, t in expected_weights.items() if t.data_ptr() not in addr_set]
     unexpected = [v["name"] for v in views if v["address"] not in {t.data_ptr() for t in expected_weights.values()}]
@@ -1029,6 +1131,21 @@ def test_ltx25_cuda_graph_prepare_replay_zero_sync_and_coemitted_outputs(
     assert bool(torch.isfinite(pcm_t2v).all())
     assert float(pcm_t2v.abs().max().item()) <= 1.0
 
+    if two_stage:
+        # Decode reads the committed seed and leaves both the state row and arena allocation intact.
+        saved_state = b["state_pool"].clone()
+        b["sampling_seed"][0] = 123
+        prepared.resources[1].buffer.fill_(0xFF)
+        allocated = torch.cuda.memory_allocated()
+        _replay_zero_sync(["decode_b1_128x64x9"])
+        assert torch.cuda.memory_allocated() == allocated
+        assert torch.equal(b["state_pool"], saved_state)
+        assert torch.equal(nv12_t2v, b["nv12_output_128x64x9"])
+        assert torch.equal(pcm_t2v, b["pcm_output_128x64x9"])
+        _replay_zero_sync(["encode_b1_t16", "__denoise_loop__", "decode_b1_128x64x9"], run_denoise=True)
+        assert not torch.equal(pcm_t2v, b["pcm_output_128x64x9"])
+        b["sampling_seed"][0] = 2026
+
     # 5. Zero-host-sync I2V replay (`vision_p16` -> `encode_b1_t16` -> `denoise_b1_p25` -> both aspect ratios).
     b["vision_slot"].fill_(0)
     b["vision_generation"].fill_(4)
@@ -1055,6 +1172,13 @@ def test_ltx25_cuda_graph_prepare_replay_zero_sync_and_coemitted_outputs(
 
     _replay_zero_sync(["encode_b1_t16", "__denoise_loop__", "decode_b1_128x64x9"], run_denoise=True)
     assert int(b["completion_records"][0, 0, 5].item()) == STATUS_FINISHED
+    if two_stage:
+        arena = prepared.resources[0].arena
+        reference = arena.slot_view(1, "ref_first_frame")
+        assert reference.shape == (10, 16)
+        assert reference[:8].abs().max() > 0
+        assert reference[8:].abs().max() > 0
+        torch.testing.assert_close(arena.slot_view(1, "latents")[:2], reference[8:].float(), atol=0, rtol=0)
     nv12_i2v = b["nv12_output_128x64x9"].clone()
     assert not torch.equal(nv12_t2v, nv12_i2v)
 
@@ -1081,3 +1205,8 @@ def test_ltx25_cuda_graph_prepare_replay_zero_sync_and_coemitted_outputs(
     _replay_zero_sync(["encode_b1_t16"])
     assert int(b["completion_records"][0, 0, 5].item()) == STATUS_INACTIVE
     assert torch.equal(b["state_pool"], saved_state)
+    if two_stage:
+        for graph in ("denoise_b1_p25", "decode_b1_64x128x9"):
+            _replay_zero_sync([graph])
+            assert int(b["completion_records"][0, 0, 5].item()) == STATUS_INACTIVE
+            assert torch.equal(b["state_pool"], saved_state)

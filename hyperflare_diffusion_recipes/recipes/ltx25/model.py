@@ -283,6 +283,7 @@ class LTX25VisionEncoder(nn.Module):
         vae: AutoencoderKLLTX2Video,
         *,
         patch_capacity: int,
+        two_stage: bool = False,
         canvases: Sequence[tuple[int, int]],
         max_spatial_patches: int,
         transformer_patch_size: int = 1,
@@ -291,6 +292,7 @@ class LTX25VisionEncoder(nn.Module):
         super().__init__()
         self.vae = vae
         self.patch_capacity = int(patch_capacity)
+        self.two_stage = two_stage
         self.canvases = tuple((int(w), int(h)) for w, h in canvases)
         self.max_spatial_patches = int(max_spatial_patches)
         self.transformer_patch_size = int(transformer_patch_size)
@@ -390,14 +392,20 @@ class LTX25VisionEncoder(nn.Module):
         position_ids: torch.Tensor,
         num_patches: torch.Tensor,
     ) -> torch.Tensor:
-        """Return `[num_canvases, max_spatial_patches, D_v]` normalized first-frame latents."""
+        """Stack normalized first-frame latents per canvas, with the optional coarse reference last."""
         canvas, act_h, act_w = self._unpatch_to_canvas(pixels, position_ids, num_patches)
         encoded_per_canvas: list[torch.Tensor] = []
         for idx in range(len(self.canvases)):
             gy = getattr(self, f"canvas_gy_{idx}")
             gx = getattr(self, f"canvas_gx_{idx}")
             sampled = self._sample_active_region(canvas, act_h, act_w, gy, gx)
-            encoded_per_canvas.append(self.encode_single_frame_canvas(sampled))
+            encoded = self.encode_single_frame_canvas(sampled)
+            if self.two_stage:
+                # ENCODE releases the vision slot. Keep a separate VAE reference at each latent resolution.
+                half = F.interpolate(sampled, scale_factor=0.5, mode="bilinear", align_corners=False)
+                coarse = self.encode_single_frame_canvas(half)[: self.max_spatial_patches // 4]
+                encoded = torch.cat((encoded, coarse), dim=0)
+            encoded_per_canvas.append(encoded)
         return torch.stack(encoded_per_canvas, dim=0)
 
 
