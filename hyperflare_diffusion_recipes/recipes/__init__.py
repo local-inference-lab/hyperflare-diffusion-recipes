@@ -22,6 +22,7 @@ def recipes() -> tuple[Recipe, ...]:
     from .ltx25.recipe import RECIPE as ltx25
     from .minimax_h3.recipe import RECIPE as minimax_h3
     from .minimax_h3_image.recipe import RECIPE as minimax_h3_image
+    from .moss_image.recipe import RECIPE as moss_image
     from .qwen_image_21.recipe import RECIPE as qwen_image_21
     from .qwen_image_edit.recipe import RECIPE as qwen_image_edit
     from .wan22_ti2v.recipe import RECIPE as wan22_ti2v
@@ -36,6 +37,7 @@ def recipes() -> tuple[Recipe, ...]:
         ltx25,
         minimax_h3,
         minimax_h3_image,
+        moss_image,
         qwen_image_21,
         qwen_image_edit,
         wan22_ti2v,

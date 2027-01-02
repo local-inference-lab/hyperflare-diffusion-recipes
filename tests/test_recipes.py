@@ -88,11 +88,13 @@ def test_recipe_modules_import_without_gpu_or_diffusers():
         "assert 'ltx-2.5' in aliases()\n"
         "assert 'minimax-h3' in aliases()\n"
         "assert 'minimax-h3-image' in aliases()\n"
+        "assert 'moss-image-sft' in aliases()\n"
+        "assert 'moss-image-base' in aliases()\n"
         "assert 'qwen-image-2.1-turbo' in aliases()\n"
         "assert 'qwen-image-edit-2509' in aliases()\n"
         "assert 'wan2.2-ti2v-5b' in aliases()\n"
         "assert 'z-image-turbo' in aliases()\n"
-        "assert len(recipes()) == 12\n"
+        "assert len(recipes()) == 13\n"
         "assert resolve('acestep-v15-xl-turbo').checkpoint.repository == 'ACE-Music/acestep-v15-xl-turbo-diffusers'\n"
         "assert resolve('cosmos3-super').checkpoint.repository == 'nvidia/Cosmos3-Super'\n"
         "assert resolve('cosmos3-super-t2i-4step').checkpoint.repository == 'nvidia/Cosmos3-Super-Text2Image-4Step'\n"
@@ -101,6 +103,8 @@ def test_recipe_modules_import_without_gpu_or_diffusers():
         "assert resolve('ltx-2.5').checkpoint.repository == 'Lightricks/LTX-2.5-Diffusers'\n"
         "assert resolve('minimax-h3').checkpoint.repository == 'MiniMaxAI/MiniMax-H3'\n"
         "assert resolve('minimax-h3-image').checkpoint.repository == 'MiniMaxAI/MiniMax-H3-Image'\n"
+        "assert resolve('moss-image-sft').checkpoint.repository == 'OpenMOSS-Team/MOSS-Image-SFT'\n"
+        "assert resolve('moss-image-base').checkpoint.repository == 'OpenMOSS-Team/MOSS-Image-Base'\n"
         "assert resolve('qwen-image-2.1-turbo').checkpoint.repository == 'Qwen/Qwen-Image-2.1-Turbo'\n"
         "assert resolve('qwen-image-edit-2509').checkpoint.repository == 'Qwen/Qwen-Image-Edit-2509'\n"
         "assert resolve('wan2.2-ti2v-5b').checkpoint.repository == 'Wan-AI/Wan2.2-TI2V-5B-Diffusers'\n"
@@ -123,6 +127,8 @@ def test_recipe_catalog_resolution_and_parameters():
         "ltx-2.5",
         "minimax-h3",
         "minimax-h3-image",
+        "moss-image-sft",
+        "moss-image-base",
         "qwen-image-2.1-turbo",
         "qwen-image-2.1",
         "qwen-image-edit-2509",
