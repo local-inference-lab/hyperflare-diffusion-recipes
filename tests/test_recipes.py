@@ -81,6 +81,7 @@ def test_recipe_modules_import_without_gpu_or_diffusers():
         "import sys\n"
         "from hyperflare_diffusion_recipes.recipes import aliases, recipes, resolve\n"
         "assert 'acestep-v15-xl-turbo' in aliases()\n"
+        "assert 'anima-base' in aliases()\n"
         "assert 'cosmos3-super' in aliases()\n"
         "assert 'cosmos3-super-t2i-4step' in aliases()\n"
         "assert 'krea-2-turbo' in aliases()\n"
@@ -91,8 +92,9 @@ def test_recipe_modules_import_without_gpu_or_diffusers():
         "assert 'qwen-image-edit-2509' in aliases()\n"
         "assert 'wan2.2-ti2v-5b' in aliases()\n"
         "assert 'z-image-turbo' in aliases()\n"
-        "assert len(recipes()) == 11\n"
+        "assert len(recipes()) == 12\n"
         "assert resolve('acestep-v15-xl-turbo').checkpoint.repository == 'ACE-Music/acestep-v15-xl-turbo-diffusers'\n"
+        "assert resolve('anima-base').checkpoint.repository == 'circlestone-labs/Anima-Base-v1.0-Diffusers'\n"
         "assert resolve('cosmos3-super').checkpoint.repository == 'nvidia/Cosmos3-Super'\n"
         "assert resolve('cosmos3-super-t2i-4step').checkpoint.repository == 'nvidia/Cosmos3-Super-Text2Image-4Step'\n"
         "assert resolve('krea-2-turbo').checkpoint.repository == 'krea/Krea-2-Turbo'\n"
@@ -114,6 +116,7 @@ def test_recipe_modules_import_without_gpu_or_diffusers():
 def test_recipe_catalog_resolution_and_parameters():
     assert aliases() == (
         "acestep-v15-xl-turbo",
+        "anima-base",
         "cosmos3-super",
         "cosmos3-super-t2i-4step",
         "krea-2-turbo",
