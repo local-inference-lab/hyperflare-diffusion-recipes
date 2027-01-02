@@ -9,9 +9,10 @@ memory planning run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from ignition.components.capacity import request_capacity
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
 from ignition.errors import UsageError
 from ignition.parameters import (
@@ -24,6 +25,7 @@ from ignition.parameters import (
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
+    DENOISE_BATCH_CAPACITIES,
     PROMPT_ENCODER_JINJA,
     STATE_ROW_ALIGNMENT,
     DiffusionResolutionsParameters,
@@ -128,6 +130,16 @@ class Cosmos3SuperParameters(RecipeParameters):
         min_side=256,
         max_side=1536,
     )
+    max_denoise_batch: int = param(
+        1,
+        flag="--max-denoise-batch",
+        group="diffusion options",
+        value_type=int,
+        choices=DENOISE_BATCH_CAPACITIES,
+        scope=ParameterScope.COMBINE,
+        help="largest denoise batch to capture, up to --max-concurrency; batches above 1 require one GPU",
+        status_label=lambda v: f"max denoise batch {v}" if v > 1 else None,
+    )
     steps: int = param(
         DEFAULT_STEPS,
         flag="--steps",
@@ -182,6 +194,7 @@ class Cosmos3SuperParameters(RecipeParameters):
     )
 
     def validate(self, context: ParameterContext) -> None:
+        self.validate_denoise_batch(context)
         super().validate(context)
         if not MIN_STEPS <= self.steps <= MAX_STEPS:
             raise UsageError(
@@ -199,6 +212,57 @@ class Cosmos3SuperParameters(RecipeParameters):
             raise UsageError(
                 f"cosmos3-super prefill_chunk must be a positive multiple of {PAGE_TOKENS}, got {self.prefill_chunk}"
             )
+
+    def validate_denoise_batch(self, context: ParameterContext) -> None:
+        batch = self.max_denoise_batch
+        if type(batch) is not int or batch not in DENOISE_BATCH_CAPACITIES:
+            raise UsageError(f"--max-denoise-batch must be one of {DENOISE_BATCH_CAPACITIES}")
+        if batch > self.max_concurrency:
+            raise UsageError("--max-denoise-batch cannot exceed --max-concurrency")
+        if batch > 1 and (
+            context.world_size not in (None, 1)
+            or self.tensor_parallel not in (None, 1)
+            or self.multi_host or self.roce_ring or self.roce_chain
+            or not self.filter_world_sizes((1,), context)
+        ):
+            raise UsageError("--max-denoise-batch above 1 requires single-GPU preparation")
+
+    @property
+    def denoise_batches(self) -> tuple[int, ...]:
+        return tuple(b for b in DENOISE_BATCH_CAPACITIES if b <= self.max_denoise_batch)
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        if self.max_denoise_batch > 1:
+            # The fixed diffusion arena is separate from paged text state. The resident
+            # estimate includes three default pairs of BF16 prefixes, including row zero.
+            rows = 1 + request_capacity(self.max_concurrency)
+            patches = max(r.area for r in self.resolutions.parsed()) // CANVAS_MULTIPLE**2
+            prefixes = 2 * _estimate_text_page_bytes(page_tokens=self.max_text_tokens)
+            history = 4 * patches * PATCH_LATENT_DIM * 4  # Latents and three FP32 UniPC planes.
+            pool = rows * (prefixes + history + 6 * STATE_ROW_ALIGNMENT)
+            included = 3 * 2 * _estimate_text_page_bytes(page_tokens=DEFAULT_MAX_TEXT_TOKENS)
+            # Serialized captures share one peak allocation. Add vision storage only once.
+            peak = costs.graph_bytes * self.max_denoise_batch + max(0, pool - included)
+            costs = replace(costs, graph_bytes=peak)
+        return super().adjust_rank_costs(costs, context)
+
+    def capacity_relief_options(self, attempt, context: ParameterContext) -> list[str]:
+        # A smaller concurrency cannot admit a wider denoise graph.
+        return super().capacity_relief_options(
+            lambda p: attempt(p) if p.max_concurrency >= p.max_denoise_batch else None, context
+        )
+
+    def manifest_parameters(self, context: ParameterContext):
+        entries = super().manifest_parameters(context)
+        if self.max_denoise_batch == 1:
+            return [entry for entry in entries if entry[0] != "max_denoise_batch"]
+        return entries
+
+    def to_dict(self, context: ParameterContext | None = None):
+        values = super().to_dict(context)
+        if self.max_denoise_batch == 1:
+            values.pop("max_denoise_batch")
+        return values
 
 
 def prepare(

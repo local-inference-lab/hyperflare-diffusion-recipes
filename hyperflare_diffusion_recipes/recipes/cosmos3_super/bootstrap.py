@@ -9,7 +9,7 @@ Prepares one unified single-GPU `PreparedModel` combining:
 - Autoregressive multimodal text graphs (`init_b*`, `restore_b*`, `snapshot_b*`, `resume_b*`,
   `prefill_t*`, `decode_b*`) with 3D interleaved mRoPE, per-row `rope_delta` in
   `CONTINUATION_STATE`, deepstack visual residual injection, and paged BF16 KV caches.
-- Undistilled CFG diffusion graphs (`encode_b1_t*`, `denoise_b1_p*`, `decode_b1_{W}x{H}`)
+- Undistilled CFG diffusion graphs (`encode_b1_t*`, `denoise_b{B}_p*`, `decode_b1_{W}x{H}`)
   supporting text-to-image generation and vision-conditioned image editing (3-D mRoPE,
   3-layer deepstack visual injection from `VisionState.arena`, per-pass `mrope_offset`).
   The unconditional CFG prefix is derived on device inside `DIFFUSION_ENCODE` without
@@ -45,6 +45,7 @@ from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIEL
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
+from ignition.parameters import ParameterContext
 from ignition.preparation import contract as contract_lib
 from ignition.preparation import runtime_core_pb2 as pb
 from ignition.preparation.bootstrap import BasePreparationConfig
@@ -553,26 +554,51 @@ class _SuperDiffusionDenoiseForward(nn.Module):
         patch_tokens: int,
         patch_dim: int,
         prompt_dtype: torch.dtype,
+        batch_capacity: int = 1,
     ) -> None:
         super().__init__()
         self.denoiser = denoiser
         self.diff_buffers = buffers
+        self.batch_capacity = batch_capacity
         self.patch_tokens = int(patch_tokens)
         self.patch_dim = int(patch_dim)
         self.prompt_shape = buffers.arena.layout.region("prompt_embeds").shape
         self.prompt_dtype = prompt_dtype
         device = buffers.frame_index.device
-        self.noise = PhiloxGaussianNoise((1, self.patch_tokens, self.patch_dim), dtype=torch.float32).to(device)
-        self.register_buffer("row_indices", torch.arange(1, dtype=torch.int64, device=device), persistent=False)
+        self.noise = PhiloxGaussianNoise(
+            (batch_capacity, self.patch_tokens, self.patch_dim), batched_seed=True, dtype=torch.float32
+        ).to(device)
+        self.register_buffer("row_indices", torch.arange(batch_capacity, dtype=torch.int64, device=device), persistent=False)
         self.register_buffer(
             "slot_indices", torch.arange(buffers.slots, dtype=torch.int64, device=device), persistent=False
         )
 
-    def forward(self) -> None:
+    def _gather_inputs(self, safe_state_rows: torch.Tensor) -> dict[str, torch.Tensor]:
         device = self.diff_buffers.frame_index.device
-        state_rows, safe_state_rows, active_i32 = _resolve_active_diffusion_rows(
-            self.diff_buffers, batch_capacity=1, row_indices=self.row_indices
-        )
+        batch = self.batch_capacity
+        if batch > 1:
+            # Batched graphs always own both CFG prefixes. Only gather the active patch
+            # profile from the four solver planes, whose backing spans the largest canvas.
+            def gather(name, shape, dtype):
+                out = torch.empty((batch, *shape), dtype=dtype, device=device)
+                return self.diff_buffers.arena.gather_region(name, safe_state_rows, out)
+
+            inputs = {
+                name: gather(name, (self.patch_tokens, self.patch_dim), torch.float32)
+                for name in ("latents", "last_sample", "model_output_0", "model_output_1")
+            }
+            inputs.update(
+                cond_prefix_kv=gather("prompt_embeds", self.prompt_shape, self.prompt_dtype),
+                uncond_prefix_kv=gather("uncond_prompt_embeds", self.prompt_shape, self.prompt_dtype),
+                cond_text_length=gather("text_length", (1,), torch.int32).view(batch),
+                uncond_text_length=gather("uncond_text_length", (1,), torch.int32).view(batch),
+                cond_mrope_offset=gather("cond_mrope_offset", (1,), torch.int32).view(batch),
+                uncond_mrope_offset=gather("uncond_mrope_offset", (1,), torch.int32).view(batch),
+                guidance_scale=self.diff_buffers.guidance_scale[:batch],
+                image_width=self.diff_buffers.image_width[:batch],
+                image_height=self.diff_buffers.image_height[:batch],
+            )
+            return inputs
 
         arena = self.diff_buffers.arena
         cond_embeds = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
@@ -597,27 +623,15 @@ class _SuperDiffusionDenoiseForward(nn.Module):
         arena.gather_region("model_output_0", safe_state_rows, stored_m0)
         arena.gather_region("model_output_1", safe_state_rows, stored_m1)
 
-        step_index = self.diff_buffers.diffusion_step_index[:1]
-        total_steps = self.diff_buffers.diffusion_step_count[:1]
-        seed = self.diff_buffers.diffusion_sampling_seed[:1]
-        is_first = (step_index == 0).view(1, 1, 1)
-
-        initial_noise = self.noise(seed)
-        zeros = torch.zeros_like(stored_latents)
-        current_latents = torch.where(is_first, initial_noise, stored_latents)
-        last_sample = torch.where(is_first, zeros, stored_last_sample)
-        model_output_0 = torch.where(is_first, zeros, stored_m0)
-        model_output_1 = torch.where(is_first, zeros, stored_m1)
-
-        next_latents, new_last_sample, new_m0, new_m1 = self.denoiser(
-            current_latents,
-            cond_embeds,
-            uncond_embeds,
-            last_sample,
-            model_output_0,
-            model_output_1,
-            step_index,
-            total_steps,
+        inputs = {
+            "latents": stored_latents,
+            "last_sample": stored_last_sample,
+            "model_output_0": stored_m0,
+            "model_output_1": stored_m1,
+        }
+        inputs.update(
+            cond_prefix_kv=cond_embeds,
+            uncond_prefix_kv=uncond_embeds,
             guidance_scale=self.diff_buffers.guidance_scale[:1],
             cond_text_length=cond_len.reshape(1),
             uncond_text_length=uncond_len.reshape(1),
@@ -626,26 +640,46 @@ class _SuperDiffusionDenoiseForward(nn.Module):
             image_width=self.diff_buffers.image_width[:1],
             image_height=self.diff_buffers.image_height[:1],
         )
+        return inputs
 
-        next_step = (step_index + 1).reshape(1, 1).to(torch.int32)
+    def forward(self) -> None:
+        batch = self.batch_capacity
+        state_rows, safe_state_rows, active_i32 = _resolve_active_diffusion_rows(
+            self.diff_buffers, batch_capacity=batch, row_indices=self.row_indices
+        )
+        inputs = self._gather_inputs(safe_state_rows)
+        # Schedule, seed and canvas are in submission order, not state-row order.
+        step_index = self.diff_buffers.diffusion_step_index[:batch]
+        total_steps = self.diff_buffers.diffusion_step_count[:batch]
+        seed = self.diff_buffers.diffusion_sampling_seed[:batch]
+        is_first = (step_index == 0).view(batch, 1, 1)
+        inputs["latents"] = torch.where(is_first, self.noise(seed), inputs["latents"])
+        for name in ("last_sample", "model_output_0", "model_output_1"):
+            inputs[name] = torch.where(is_first, 0.0, inputs[name])
+
+        next_latents, new_last_sample, new_m0, new_m1 = self.denoiser(
+            step_index=step_index, total_steps=total_steps, **inputs
+        )
+        arena = self.diff_buffers.arena
+        next_step = (step_index + 1).reshape(batch, 1).to(torch.int32)
         arena.scatter_region("latents", next_latents, state_rows, active_i32, allow_zero=False)
         arena.scatter_region("last_sample", new_last_sample, state_rows, active_i32, allow_zero=False)
         arena.scatter_region("model_output_0", new_m0, state_rows, active_i32, allow_zero=False)
         arena.scatter_region("model_output_1", new_m1, state_rows, active_i32, allow_zero=False)
         arena.scatter_region("step_index", next_step, state_rows, active_i32, allow_zero=False)
 
-        progress_steps = next_step.reshape(1).to(torch.int64)
+        progress_steps = next_step.reshape(batch).to(torch.int64)
         write_diffusion_completion(
             completion_records=self.diff_buffers.completion_records,
             frame_index=self.diff_buffers.frame_index,
             submission_sequence=self.diff_buffers.submission_sequence,
-            row_slot_ids=self.diff_buffers.row_slot_ids,
+            row_slot_ids=torch.where(active_i32.bool(), self.diff_buffers.row_slot_ids[:batch], -1),
             row_generations=self.diff_buffers.row_generations,
             live_rows=self.diff_buffers.live_rows,
             consumed_tokens=progress_steps,
             generated_tokens=progress_steps,
             status_value=STATUS_RUNNING,
-            batch_capacity=1,
+            batch_capacity=batch,
             row_indices=self.row_indices,
             slot_indices=self.slot_indices,
         )
@@ -750,6 +784,25 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError(
                 f"Cosmos3-Super prefill_chunk_size ({self.prefill_chunk_size}) cannot exceed context ({self.context})"
             )
+        self.parameters.validate_denoise_batch(ParameterContext(root=self.parameters))
+
+
+def _denoise_graphs(
+    denoisers: dict[int, Cosmos3SuperDenoiser], buffers: _SuperDiffusionBuffers, config: PreparationConfig
+):
+    """Share each patch profile's weights and schedule across its capture widths."""
+    batches = config.parameters.denoise_batches
+    for patches, denoiser in denoisers.items():
+        for batch in batches:
+            forward = _SuperDiffusionDenoiseForward(
+                denoiser, buffers, patch_tokens=patches, patch_dim=denoiser.patch_dim,
+                prompt_dtype=config.dtype, batch_capacity=batch,
+            )
+            signature = GraphSignature(
+                kind="diffusion_denoise", batch_capacity=batch, token_capacity=patches,
+                inputs=_SUPER_DIFFUSION_DENOISE_INPUTS,
+            )
+            yield f"denoise_b{batch}_p{patches}", forward, signature
 
 
 @torch.no_grad()
@@ -825,7 +878,7 @@ def prepare_from_modules(
     image_slots = image_capacity(slots, params.vision.image_concurrency)
     blocks = config.context // PAGE_TOKENS
     max_patch_tokens = max(spec.patch_tokens for spec in resolutions)
-    max_gemm_tokens = max(max_text_tokens, config.prefill_chunk_size, slots, max_patch_tokens)
+    max_gemm_tokens = max(max_text_tokens, config.prefill_chunk_size, slots, max_patch_tokens * params.max_denoise_batch)
 
     if params.quantization == "mxfp8":
         if workspace_pool is None:
@@ -1227,22 +1280,10 @@ def prepare_from_modules(
         )
 
     denoise_graph_resolutions: dict[str, DiffusionResolutionSpec] = {}
-    for patch_tokens, group in resolutions_by_patches.items():
-        name = f"denoise_b1_p{patch_tokens}"
-        denoise_graph_resolutions[name] = group[0]
-        forwards[name] = _SuperDiffusionDenoiseForward(
-            denoise_modules[patch_tokens],
-            diff_buffers,
-            patch_tokens=patch_tokens,
-            patch_dim=patch_dim,
-            prompt_dtype=config.dtype,
-        )
-        signatures[name] = GraphSignature(
-            kind="diffusion_denoise",
-            batch_capacity=1,
-            token_capacity=patch_tokens,
-            inputs=_SUPER_DIFFUSION_DENOISE_INPUTS,
-        )
+    for name, forward, signature in _denoise_graphs(denoise_modules, diff_buffers, config):
+        denoise_graph_resolutions[name] = resolutions_by_patches[signature.token_capacity][0]
+        forwards[name] = forward
+        signatures[name] = signature
 
     decode_graph_resolutions: dict[str, DiffusionResolutionSpec] = {}
     diffusion_outputs: dict[str, list[dict[str, Any]]] = {}
@@ -1672,7 +1713,7 @@ def prepare(
         params.max_text_tokens,
         config.prefill_chunk_size,
         request_capacity(config.max_active),
-        max(spec.patch_tokens for spec in resolutions),
+        max(spec.patch_tokens for spec in resolutions) * params.max_denoise_batch,
     )
 
     workspace_pool: MXFP8WorkspacePool | None = None
