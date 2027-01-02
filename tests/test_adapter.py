@@ -24,8 +24,9 @@ from hyperflare_diffusion_recipes.components.adapter import (
     _mxfp8_accumulate_to_staging,
     _mxfp8_begin_to_staging,
     _mxfp8_commit_from_staging,
-    parse_adapter_state_dict,
     load_adapter_patches,
+    merge_split_qkv_lora_patches,
+    parse_adapter_state_dict,
     resolve_base_views,
     resolve_recipe_key_normalizer,
 )
@@ -592,3 +593,161 @@ def test_cli_export_adapter_help_imports_no_heavy_modules():
     proc = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     assert "export-adapter" in proc.stdout
+
+
+def test_split_qkv_merge_suffixless_and_ss_network_alpha(tmp_path):
+    from safetensors.torch import save_file
+
+    dim = 32
+    base_allocs = [{"index": 0, "name": "device-0", "address": 0x800_0000_0000, "nbytes": 1 << 20}]
+    fused_views = [
+        {
+            "name": "dit.layers[0].proj.qkv.weight",
+            "dtype": "bfloat16",
+            "shape": [3 * dim, dim],
+            "stride": [dim, 1],
+            "allocation_name": "device-0",
+            "memory": "device",
+            "offset": 0,
+            "nbytes": 3 * dim * dim * 2,
+            "storage_class": "weights",
+            "packing": None,
+        },
+        {
+            "name": "dit.layers[1].proj.qkv.weight",
+            "dtype": "bfloat16",
+            "shape": [3 * dim, dim],
+            "stride": [dim, 1],
+            "allocation_name": "device-0",
+            "memory": "device",
+            "offset": 65536,
+            "nbytes": 3 * dim * dim * 2,
+            "storage_class": "weights",
+            "packing": None,
+        },
+    ]
+
+    torch.manual_seed(11)
+    aq, bq = torch.randn(4, dim), torch.randn(dim, 4)
+    ak, bk = torch.randn(6, dim), torch.randn(dim, 6)
+    av, bv = torch.randn(8, dim), torch.randn(dim, 8)
+    aq1, bq1 = torch.randn(4, dim), torch.randn(dim, 4)
+    av1, bv1 = torch.randn(4, dim), torch.randn(dim, 4)
+
+    # Full split q/k/v with mixed ranks and per-module alpha, plus partial q/v subset using ss_network_alpha.
+    st_path = tmp_path / "split_qkv.safetensors"
+    save_file(
+        {
+            "dit.layers.0.proj.q.lora_down.weight": aq,
+            "dit.layers.0.proj.q.lora_up.weight": bq,
+            "dit.layers.0.proj.q.alpha": torch.tensor(8.0),
+            "dit.layers.0.proj.k.lora_down.weight": ak,
+            "dit.layers.0.proj.k.lora_up.weight": bk,
+            "dit.layers.0.proj.k.alpha": torch.tensor(3.0),
+            "dit.layers.0.proj.v.lora_down.weight": av,
+            "dit.layers.0.proj.v.lora_up.weight": bv,
+            "dit.layers.0.proj.v.alpha": torch.tensor(4.0),
+            "dit.layers.1.proj.q.lora_A.weight": aq1,
+            "dit.layers.1.proj.q.lora_B.weight": bq1,
+            "dit.layers.1.proj.v.lora_A.weight": av1,
+            "dit.layers.1.proj.v.lora_B.weight": bv1,
+        },
+        str(st_path),
+        metadata={"ss_network_alpha": "2.0"},
+    )
+    matched = resolve_base_views(load_adapter_patches(st_path), fused_views, base_allocs)
+    assert [m.view["name"] for m in matched] == [
+        "dit.layers[0].proj.qkv.weight",
+        "dit.layers[1].proj.qkv.weight",
+    ]
+    p0 = matched[0].patch
+    assert isinstance(p0, LoraPatch) and p0.alpha_scale == 1.0
+    exp0 = torch.cat(((8.0 / 4.0) * (bq @ aq), (3.0 / 6.0) * (bk @ ak), (4.0 / 8.0) * (bv @ av)), dim=0)
+    assert (p0.lora_b @ p0.lora_a - exp0).abs().max().item() < 1e-5
+
+    p1 = matched[1].patch
+    assert isinstance(p1, LoraPatch) and p1.alpha_scale == 1.0
+    exp1 = torch.cat(((2.0 / 4.0) * (bq1 @ aq1), torch.zeros(dim, dim), (2.0 / 4.0) * (bv1 @ av1)), dim=0)
+    assert (p1.lora_b @ p1.lora_a - exp1).abs().max().item() < 1e-5
+
+    # Suffix-less `.lora_A` / `.lora_B` keys parse and merge cleanly into fused `.qkv`.
+    suffixless = parse_adapter_state_dict(
+        {
+            "dit.layers.0.proj.q.lora_A": aq,
+            "dit.layers.0.proj.q.lora_B": bq,
+            "dit.layers.0.proj.k.lora_A": ak,
+            "dit.layers.0.proj.k.lora_B": bk,
+            "dit.layers.0.proj.v.lora_A": av,
+            "dit.layers.0.proj.v.lora_B": bv,
+        }
+    )
+    matched_sl = resolve_base_views(suffixless, fused_views, base_allocs)
+    assert len(matched_sl) == 1 and matched_sl[0].view["name"] == "dit.layers[0].proj.qkv.weight"
+    psl = matched_sl[0].patch
+    assert isinstance(psl, LoraPatch) and psl.alpha_scale == 1.0
+    assert (psl.lora_b @ psl.lora_a - torch.cat((bq @ aq, bk @ ak, bv @ av), dim=0)).abs().max().item() < 1e-5
+
+    # Base cores exposing split `.q`/`.k`/`.v` views pass patches through unmerged.
+    split_views = [
+        {
+            "name": f"dit.layers[0].proj.{part}.weight",
+            "dtype": "bfloat16",
+            "shape": [dim, dim],
+            "stride": [dim, 1],
+            "allocation_name": "device-0",
+            "memory": "device",
+            "offset": idx * 8192,
+            "nbytes": dim * dim * 2,
+            "storage_class": "weights",
+            "packing": None,
+        }
+        for idx, part in enumerate(("q", "k", "v"))
+    ]
+    passthrough = merge_split_qkv_lora_patches(suffixless, split_views)
+    assert len(passthrough) == 3
+    assert [p.target_key for p in passthrough] == [
+        "dit.layers.0.proj.k",
+        "dit.layers.0.proj.q",
+        "dit.layers.0.proj.v",
+    ]
+
+    # Fail-closed checks: fused + split conflict, non-LoRA split patch, out_features and in_features mismatch.
+    conflict = parse_adapter_state_dict(
+        {
+            "dit.layers.0.proj.qkv.lora_A.weight": torch.zeros(4, dim),
+            "dit.layers.0.proj.qkv.lora_B.weight": torch.zeros(3 * dim, 4),
+            "dit.layers.0.proj.q.lora_A.weight": torch.zeros(4, dim),
+            "dit.layers.0.proj.q.lora_B.weight": torch.zeros(dim, 4),
+        }
+    )
+    with pytest.raises(UsageError, match="both fused"):
+        merge_split_qkv_lora_patches(conflict, fused_views)
+
+    split_lokr = parse_adapter_state_dict(
+        {
+            "dit.layers.0.proj.q.lokr_w1": torch.zeros(4, 4),
+            "dit.layers.0.proj.q.lokr_w2": torch.zeros(8, 8),
+        }
+    )
+    with pytest.raises(UsageError, match="non-LoRA"):
+        merge_split_qkv_lora_patches(split_lokr, fused_views)
+
+    bad_out = parse_adapter_state_dict(
+        {
+            "dit.layers.0.proj.q.lora_A.weight": torch.zeros(4, dim),
+            "dit.layers.0.proj.q.lora_B.weight": torch.zeros(dim + 1, 4),
+        }
+    )
+    with pytest.raises(UsageError, match="out_features"):
+        merge_split_qkv_lora_patches(bad_out, fused_views)
+
+    bad_in = parse_adapter_state_dict(
+        {
+            "dit.layers.0.proj.q.lora_A.weight": torch.zeros(4, dim),
+            "dit.layers.0.proj.q.lora_B.weight": torch.zeros(dim, 4),
+            "dit.layers.0.proj.k.lora_A.weight": torch.zeros(4, dim + 1),
+            "dit.layers.0.proj.k.lora_B.weight": torch.zeros(dim, 4),
+        }
+    )
+    with pytest.raises(UsageError, match="mismatched in_features"):
+        merge_split_qkv_lora_patches(bad_in, fused_views)
