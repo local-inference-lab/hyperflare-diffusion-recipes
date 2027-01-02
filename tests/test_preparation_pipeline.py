@@ -423,11 +423,51 @@ def test_z_image_turbo_end_to_end_graph_capture_and_replay(tmp_path):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required for graph capture pipeline test")
 def test_minimax_h3_image_end_to_end_graph_capture_and_replay(tmp_path):
     torch.manual_seed(23)
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
     tok_dir = tmp_path / "minimax_tok"
     tok_dir.mkdir()
-    (tok_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    vocab = {f"t{i}": i for i in range(60)}
+    tok = Tokenizer(WordLevel(vocab=vocab, unk_token="t0"))
+    tok.pre_tokenizer = Whitespace()
+    tok.add_special_tokens(["<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "<|im_end|>"])
+    tok.save(str(tok_dir / "tokenizer.json"))
     (tok_dir / "tokenizer_config.json").write_text(
         json.dumps({"eos_token": "<|im_end|>", "clean_up_tokenization_spaces": True}),
+        encoding="utf-8",
+    )
+    (tok_dir / "preprocessor_config.json").write_text(
+        json.dumps(
+            {
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5],
+                "processor_class": "Qwen3VLProcessor",
+                "image_processor_type": "Qwen2VLImageProcessorFast",
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "merge_size": 2,
+                "size": {"shortest_edge": 65536, "longest_edge": 16777216},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tok_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3_vl",
+                "image_token_id": 61,
+                "video_token_id": 62,
+                "vision_config": {
+                    "patch_size": 16,
+                    "temporal_patch_size": 2,
+                    "spatial_merge_size": 2,
+                    "in_channels": 3,
+                    "num_position_embeddings": 2304,
+                },
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -435,24 +475,24 @@ def test_minimax_h3_image_end_to_end_graph_capture_and_replay(tmp_path):
         Qwen3VLConfig(
             text_config={
                 "vocab_size": 64,
-                "hidden_size": 24,
-                "intermediate_size": 48,
+                "hidden_size": 32,
+                "intermediate_size": 64,
                 "num_hidden_layers": 5,
                 "num_attention_heads": 4,
                 "num_key_value_heads": 2,
-                "head_dim": 6,
-                "rope_scaling": {"mrope_interleaved": True, "mrope_section": [1, 1, 1], "rope_type": "default"},
+                "head_dim": 8,
+                "rope_scaling": {"mrope_interleaved": True, "mrope_section": [2, 1, 1], "rope_type": "default"},
             },
             vision_config={
                 "depth": 1,
                 "hidden_size": 16,
                 "intermediate_size": 32,
                 "num_heads": 2,
-                "out_hidden_size": 24,
+                "out_hidden_size": 32,
                 "deepstack_visual_indexes": [0],
             },
         )
-    ).eval()
+    ).to(dtype=torch.bfloat16).eval()
     transformer = MiniMaxH3ImageTransformer2DModel(
         num_attention_heads=4,
         attention_head_dim=16,
@@ -462,13 +502,13 @@ def test_minimax_h3_image_end_to_end_graph_capture_and_replay(tmp_path):
         ffn_dim=64,
         in_channels=4,
         patch_size=(1, 2, 2),
-        text_dim=24,
+        text_dim=32,
         freq_dim=16,
         time_embed_hidden_dim=32,
         time_embed_dim=16,
         rope_freq_dim=2,
         num_pdd_heads=FIXED_PDD_STEPS,
-    ).eval()
+    ).to(dtype=torch.bfloat16).eval()
     vae = AutoencoderKLMiniMaxH3Image(
         in_channels=3,
         out_channels=3,
@@ -512,11 +552,17 @@ def test_minimax_h3_image_end_to_end_graph_capture_and_replay(tmp_path):
         tokenizer_dir=tok_dir,
         config=config,
         text_buckets=(32, 64),
+        patch_capacities=(4,),
+        features_per_request=8,
+        max_images=2,
+        ref_vae_canvases=((16, 16),),
+        max_ref_patches=4,
     )
     try:
         assert prepared.completion_token_capacity == 1
         assert "completion_logprobs" not in prepared.buffers
         assert set(prepared.signatures) == {
+            "vision_p4",
             "encode_b1_t32",
             "encode_b1_t64",
             "denoise_b1_p32",
@@ -527,9 +573,11 @@ def test_minimax_h3_image_end_to_end_graph_capture_and_replay(tmp_path):
         server = prepared.server_config
         assert (server["pages"], server["page_tokens"], server["snapshots"], server["prefill_chunk_size"]) == (0, 0, 0, 0)
         assert "sampling_defaults" not in server
-        assert server["frontend"]["prompt_encoder"] == int(PromptEncoder.PROMPT_RAW_TEXT)
+        assert server["frontend"].get("prompt_encoder", int(PromptEncoder.PROMPT_JINJA)) == int(
+            PromptEncoder.PROMPT_JINJA
+        )
         assert server["frontend"]["eos_token_ids"] == []
-        assert set(server["assets"]) == {"tokenizer"}
+        assert {"tokenizer", "chat_template"} <= set(server["assets"])
 
         wire_contract = json_format.ParseDict(server["model_contract"], pb.ModelContract())
         decoded_contract = pb.ModelContract()
@@ -550,7 +598,7 @@ def test_minimax_h3_image_end_to_end_graph_capture_and_replay(tmp_path):
         assert [output.default_variant for output in decode_outputs] == [True, False]
 
         wire_frontend = json_format.ParseDict(server["frontend"], pb.FrontendSettings())
-        assert wire_frontend.prompt_encoder == pb.PROMPT_RAW_TEXT
+        assert wire_frontend.prompt_encoder == pb.PROMPT_JINJA
 
         # Replay full ENCODE -> 6 PDD DENOISE steps -> DECODE.
         rgb_1 = _run_diffusion_request(

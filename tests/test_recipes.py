@@ -45,7 +45,7 @@ from hyperflare_diffusion_recipes.components.flow_matching import (
     minimax_h3_image_sigmas,
 )
 from hyperflare_diffusion_recipes.components.preparation import prepare_diffusion_model
-from hyperflare_diffusion_recipes.parameters import PROMPT_ENCODER_JINJA, PROMPT_ENCODER_RAW_TEXT
+from hyperflare_diffusion_recipes.parameters import PROMPT_ENCODER_JINJA
 from hyperflare_diffusion_recipes.recipes import aliases, resolve
 from hyperflare_diffusion_recipes.recipes.acestep_v15.bootstrap import declare_acestep_weights
 from hyperflare_diffusion_recipes.recipes.acestep_v15.model import fold_oobleck_decoder_and_drop_encoder
@@ -160,7 +160,7 @@ def test_recipe_catalog_resolution_and_parameters():
     assert minimax.checkpoint.repository == "MiniMaxAI/MiniMax-H3-Image"
     assert isinstance(minimax.recipe.parameters, MiniMaxH3ImageParameters)
     assert minimax.recipe.parameters.steps == FIXED_PDD_STEPS
-    assert minimax.recipe.parameters.prompt_encoder == PROMPT_ENCODER_RAW_TEXT
+    assert minimax.recipe.parameters.prompt_encoder == PROMPT_ENCODER_JINJA
     assert [r.label for r in minimax.recipe.parameters.resolutions.parsed()] == [
         "1024x1024",
         "1536x1024",
