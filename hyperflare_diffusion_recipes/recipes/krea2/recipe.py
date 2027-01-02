@@ -27,6 +27,8 @@ from hyperflare_diffusion_recipes.parameters import (
 
 KREA2_TURBO_REPOSITORY = "krea/Krea-2-Turbo"
 KREA2_TURBO_REVISION = "98e0fe118d17c9e3547fbb2e25acdbae2cadf7c7"
+KREA2_RAW_REPOSITORY = "krea/Krea-2-Raw"
+KREA2_RAW_REVISION = "6b0ece7fffb640c5e3bcbe0a7f10f66b8e60a603"
 
 # Five aspect ratios sharing three patch-token denoise profiles (4096, 3840, 4032).
 DEFAULT_RESOLUTIONS = "1024x1024,1280x768,768x1280,1344x768,768x1344"
@@ -34,6 +36,17 @@ DEFAULT_STEPS = 8
 MIN_STEPS = 1
 MAX_STEPS = 50
 DISTILLED_TIMESTEP_MU = 1.15
+DEFAULT_GUIDANCE_SCALE = 1.0
+MIN_GUIDANCE_SCALE = 1.0
+MAX_GUIDANCE_SCALE = 10.0
+DEFAULT_MAX_REF_IMAGES = 1
+MAX_REF_IMAGES_LIMIT = 2
+MAX_REF_TOKENS_PER_IMAGE = 1024
+REF_CANVASES: tuple[tuple[int, int], ...] = (
+    (1024, 1024),
+    (1280, 768),
+    (768, 1280),
+)
 DEFAULT_QUANTIZATION = "bf16"
 QUANTIZATION_CHOICES: tuple[str, ...] = ("bf16", "mxfp8")
 
@@ -223,6 +236,47 @@ class Krea2Parameters(RecipeParameters):
         help="DiT, text-fusion, and Qwen3-VL block linear weight format: bf16 (default) or mxfp8",
         status_label=lambda v: f"quantization {v}",
     )
+    guidance_scale: float = param(
+        DEFAULT_GUIDANCE_SCALE,
+        flag="--guidance-scale",
+        group="diffusion options",
+        metavar="SCALE",
+        value_type=float,
+        min_value=MIN_GUIDANCE_SCALE,
+        max_value=MAX_GUIDANCE_SCALE,
+        manifest_key="guidance_scale",
+        dict_key="guidance_scale",
+        scope=ParameterScope.COMBINE,
+        repro_always=True,
+        help="default standard CFG scale (1.0 disables CFG blend; 3.0 typical for krea-2-raw edit)",
+        status_label=lambda v: f"guidance {v}",
+    )
+    enable_edit: bool = param(
+        False,
+        flag="--enable-edit",
+        group="diffusion options",
+        manifest_key="enable_edit",
+        dict_key="enable_edit",
+        scope=ParameterScope.COMBINE,
+        repro_always=True,
+        help="enable Qwen3-VL grounded VISION graph, in-context source latents, and runtime CFG",
+        status_label=lambda v: "edit enabled" if v else "t2i only",
+    )
+    max_reference_images: int = param(
+        DEFAULT_MAX_REF_IMAGES,
+        flag="--max-reference-images",
+        group="diffusion options",
+        metavar="N",
+        value_type=int,
+        min_value=1,
+        max_value=MAX_REF_IMAGES_LIMIT,
+        manifest_key="max_reference_images",
+        dict_key="max_reference_images",
+        scope=ParameterScope.COMBINE,
+        repro_always=True,
+        help="maximum reference images when --enable-edit is set (1 or 2; default: 1)",
+        status_label=lambda v: f"max refs {v}",
+    )
     prompt_encoder: str = param(
         PROMPT_ENCODER_JINJA,
         cli=False,
@@ -240,6 +294,16 @@ class Krea2Parameters(RecipeParameters):
         if self.quantization not in QUANTIZATION_CHOICES:
             raise UsageError(
                 f"krea-2-turbo quantization must be one of {QUANTIZATION_CHOICES}, got {self.quantization!r}"
+            )
+        if not MIN_GUIDANCE_SCALE <= self.guidance_scale <= MAX_GUIDANCE_SCALE:
+            raise UsageError(
+                f"krea2 guidance_scale must be in [{MIN_GUIDANCE_SCALE}, {MAX_GUIDANCE_SCALE}], "
+                f"got {self.guidance_scale}"
+            )
+        if not 1 <= self.max_reference_images <= MAX_REF_IMAGES_LIMIT:
+            raise UsageError(
+                f"krea2 max_reference_images must be in [1, {MAX_REF_IMAGES_LIMIT}], "
+                f"got {self.max_reference_images}"
             )
         if self.prompt_encoder != PROMPT_ENCODER_JINJA:
             raise UsageError(
@@ -278,11 +342,25 @@ class Krea2Parameters(RecipeParameters):
         max_patches = max(
             (res.width // CANVAS_MULTIPLE) * (res.height // CANVAS_MULTIPLE) for res in parsed
         )
+        extra_regions: tuple[tuple[str, tuple[int, ...], str], ...] = ()
+        if self.enable_edit:
+            extra_regions = (
+                ("uncond_prompt_embeds", (self.max_text_tokens, HIDDEN_SIZE), "bfloat16"),
+                ("uncond_text_length", (1,), "int32"),
+                (
+                    "ref_latents",
+                    (self.max_reference_images * MAX_REF_TOKENS_PER_IMAGE, PATCH_LATENT_DIM),
+                    "bfloat16",
+                ),
+                ("ref_grids", (self.max_reference_images, 2), "int32"),
+                ("ref_count", (1,), "int32"),
+            )
         row_bytes = estimate_diffusion_state_row_bytes(
             prompt_shape=(self.max_text_tokens, HIDDEN_SIZE),
             latent_shape=(max_patches, PATCH_LATENT_DIM),
             prompt_dtype="bfloat16",
             latent_dtype="float32",
+            extra_regions=extra_regions,
         )
         return replace(costs, state_row_bytes=row_bytes)
 
@@ -338,6 +416,16 @@ RECIPE = Recipe(
             device_bytes=_KREA2_TURBO_DEVICE_BYTES,
             online_quantized_device_bytes=_KREA2_TURBO_ONLINE_QUANTIZED_DEVICE_BYTES,
             served_model_name="Krea-2-Turbo",
+        ),
+        Checkpoint(
+            alias="krea-2-raw",
+            repository=KREA2_RAW_REPOSITORY,
+            revision=KREA2_RAW_REVISION,
+            architecture="Krea2Pipeline",
+            stored_bytes=_KREA2_TURBO_STORED_BYTES,
+            device_bytes=_KREA2_TURBO_DEVICE_BYTES,
+            online_quantized_device_bytes=_KREA2_TURBO_ONLINE_QUANTIZED_DEVICE_BYTES,
+            served_model_name="Krea-2-Raw",
         ),
     ),
     context=krea2_input_token_capacity(MAX_TEXT_TOKENS),

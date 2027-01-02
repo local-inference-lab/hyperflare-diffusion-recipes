@@ -35,22 +35,32 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import math
+
 from diffusers.models.autoencoders.autoencoder_kl_qwenimage import AutoencoderKLQwenImage
 from diffusers.models.transformers.transformer_krea2 import Krea2Transformer2DModel
+from diffusers.pipelines.krea2.pipeline_krea2 import calculate_shift
 from diffusers.schedulers import FlowMatchEulerDiscreteScheduler
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from hyperflare_diffusion_recipes.components.cosmos3_vision import (
+    Cosmos3VisionEncoder,
+    Cosmos3VisionMetadata,
+)
 from hyperflare_diffusion_recipes.components.flow_matching import unit_range_rgb_to_uint8_hwc
 from hyperflare_diffusion_recipes.recipes.krea2.recipe import (
+    DEFAULT_GUIDANCE_SCALE,
     DEFAULT_MAX_TEXT_TOKENS,
     DISTILLED_TIMESTEP_MU,
+    MAX_REF_TOKENS_PER_IMAGE,
     MAX_STEPS,
     PATCH_SIZE,
     PROMPT_PREFIX_TOKENS,
     PROMPT_SUFFIX_TOKENS,
+    REF_CANVASES,
     TEXT_SELECT_LAYERS,
     VAE_SPATIAL_COMPRESSION,
 )
@@ -107,15 +117,14 @@ def build_krea2_schedule_tables(
     *,
     max_steps: int = MAX_STEPS,
     mu: float = DISTILLED_TIMESTEP_MU,
+    is_distilled: bool = True,
+    image_seq_len: int | None = None,
     scheduler_config: Mapping[str, Any] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Precompute FP32 `(sigmas_table, timesteps_table)` for distilled `Krea2Pipeline` across `1..=max_steps`.
+    """Precompute FP32 `(sigmas_table, timesteps_table)` for `Krea2Pipeline` across `1..=max_steps`.
 
-    Returns:
-    - `sigmas_table`: `float32[max_steps + 1, max_steps + 1]` where row `n` holds
-      `scheduler.sigmas` of length `n + 1` (ending in `0.0`).
-    - `timesteps_table`: `float32[max_steps + 1, max_steps]` where row `n` holds
-      `scheduler.timesteps / num_train_timesteps` in `[0, 1]`.
+    When `is_distilled=True`, uses fixed `mu` (`1.15`). When `is_distilled=False`,
+    computes `calculate_shift(image_seq_len, ...)` matching `Krea2Pipeline`.
     """
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError(f"max_steps must be a positive integer, got {max_steps}")
@@ -135,13 +144,28 @@ def build_krea2_schedule_tables(
             use_dynamic_shifting=True,
         )
 
+    if is_distilled:
+        eff_mu = float(mu)
+    else:
+        if image_seq_len is None or image_seq_len <= 0:
+            raise ValueError("non-distilled Krea 2 schedule requires positive image_seq_len")
+        eff_mu = float(
+            calculate_shift(
+                int(image_seq_len),
+                scheduler.config.get("base_image_seq_len", 256),
+                scheduler.config.get("max_image_seq_len", 6400),
+                scheduler.config.get("base_shift", 0.5),
+                scheduler.config.get("max_shift", 1.15),
+            )
+        )
+
     num_train_timesteps = float(scheduler.config.num_train_timesteps)
     sigmas_table = torch.zeros((max_steps + 1, max_steps + 1), dtype=torch.float32)
     timesteps_table = torch.zeros((max_steps + 1, max_steps), dtype=torch.float32)
 
     for n in range(1, max_steps + 1):
         raw_sigmas = np.linspace(1.0, 1.0 / n, n)
-        scheduler.set_timesteps(n, sigmas=raw_sigmas, mu=float(mu))
+        scheduler.set_timesteps(n, sigmas=raw_sigmas, mu=eff_mu)
         sigmas_table[n, : n + 1] = scheduler.sigmas.to(torch.float32)
         timesteps_table[n, :n] = scheduler.timesteps.to(torch.float32) / num_train_timesteps
 
@@ -672,3 +696,568 @@ def extract_krea2_tokenizer_ids(tokenizer_dir: str | Path) -> tuple[int, tuple[i
             f"expected {PROMPT_SUFFIX_TOKENS} Krea 2 suffix tokens, got {len(suffix_ids)} ({suffix_ids!r})"
         )
     return pad_token_id, suffix_ids
+
+
+_UNPATCH_PATCH_SIZE = 16
+_UNPATCH_MAX_GRID_SIDE = 128
+_UNPATCH_MAX_PIXELS_SIDE = _UNPATCH_MAX_GRID_SIDE * _UNPATCH_PATCH_SIZE  # 2048
+
+
+class Krea2EditVisionEncoder(nn.Module):
+    """Dual-branch zero-sync encoder: Qwen3-VL ViT (deepstack) + `AutoencoderKLQwenImage` reference latents."""
+
+    def __init__(
+        self,
+        visual: nn.Module,
+        vae: AutoencoderKLQwenImage,
+        *,
+        patch_capacity: int,
+        ref_canvases: tuple[tuple[int, int], ...] = REF_CANVASES,
+        max_ref_tokens: int = MAX_REF_TOKENS_PER_IMAGE,
+        patch_size: int = PATCH_SIZE,
+        vae_spatial_compression: int = VAE_SPATIAL_COMPRESSION,
+    ) -> None:
+        super().__init__()
+        self.patch_capacity = int(patch_capacity)
+        self.ref_canvases = tuple((int(w), int(h)) for w, h in ref_canvases)
+        self.max_ref_tokens = int(max_ref_tokens)
+        self.patch_size = int(patch_size)
+        self.vae_spatial_compression = int(vae_spatial_compression)
+        self.vit = Cosmos3VisionEncoder(visual, patch_capacity=self.patch_capacity)
+        self.vae = vae
+        self.latent_channels = int(vae.config.z_dim)
+        self.packed_latent_dim = self.latent_channels * self.patch_size * self.patch_size
+        stride = self.vae_spatial_compression * self.patch_size
+
+        device = next(vae.parameters()).device
+        dtype = next(vae.parameters()).dtype
+        mean_vals = getattr(vae.config, "latents_mean", None) or [0.0] * self.latent_channels
+        std_vals = getattr(vae.config, "latents_std", None) or [1.0] * self.latent_channels
+        self.register_buffer(
+            "latents_mean",
+            torch.tensor(mean_vals, dtype=dtype, device=device).view(1, self.latent_channels, 1, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "latents_inv_std",
+            (1.0 / torch.tensor(std_vals, dtype=dtype, device=device)).view(
+                1, self.latent_channels, 1, 1, 1
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "canvas_log_aspects",
+            torch.tensor([math.log(w / h) for w, h in self.ref_canvases], dtype=torch.float32, device=device),
+            persistent=False,
+        )
+        self.register_buffer(
+            "ref_grids_table",
+            torch.tensor([[h // stride, w // stride] for w, h in self.ref_canvases], dtype=torch.int32, device=device),
+            persistent=False,
+        )
+        self.register_buffer(
+            "patch_arange",
+            torch.arange(self.patch_capacity, dtype=torch.int64, device=device),
+            persistent=False,
+        )
+        for idx, (w, h) in enumerate(self.ref_canvases):
+            gy = (torch.arange(h, dtype=torch.float32, device=device) + 0.5) / float(h)
+            gx = (torch.arange(w, dtype=torch.float32, device=device) + 0.5) / float(w)
+            self.register_buffer(f"gy_{idx}", gy.view(1, h, 1), persistent=False)
+            self.register_buffer(f"gx_{idx}", gx.view(1, 1, w), persistent=False)
+
+    def _unpatch_to_canvas(
+        self,
+        pixels: torch.Tensor,
+        position_ids: torch.Tensor,
+        num_patches: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        device = pixels.device
+        valid = self.patch_arange < num_patches.reshape(1).to(torch.int64)
+        rows = torch.where(valid, position_ids[:, 0].clamp(0, _UNPATCH_MAX_GRID_SIDE - 1), 0)
+        cols = torch.where(valid, position_ids[:, 1].clamp(0, _UNPATCH_MAX_GRID_SIDE - 1), 0)
+        grid_h = (torch.where(valid, rows, 0).amax() + 1).clamp(1, _UNPATCH_MAX_GRID_SIDE)
+        grid_w = (torch.where(valid, cols, 0).amax() + 1).clamp(1, _UNPATCH_MAX_GRID_SIDE)
+
+        frame0 = pixels.view(self.patch_capacity, 3, 2, _UNPATCH_PATCH_SIZE, _UNPATCH_PATCH_SIZE)[:, :, 0, :, :]
+        frame0 = torch.where(valid.view(self.patch_capacity, 1, 1, 1), frame0, 0.0)
+        sink_cell = _UNPATCH_MAX_GRID_SIDE * _UNPATCH_MAX_GRID_SIDE
+        grid_buf = torch.zeros(
+            (sink_cell + 1, 3, _UNPATCH_PATCH_SIZE, _UNPATCH_PATCH_SIZE),
+            dtype=torch.float32,
+            device=device,
+        )
+        cell_idx = torch.where(valid, rows * _UNPATCH_MAX_GRID_SIDE + cols, sink_cell)
+        grid_buf.index_copy_(0, cell_idx, frame0)
+        canvas = (
+            grid_buf[:sink_cell]
+            .view(_UNPATCH_MAX_GRID_SIDE, _UNPATCH_MAX_GRID_SIDE, 3, _UNPATCH_PATCH_SIZE, _UNPATCH_PATCH_SIZE)
+            .permute(2, 0, 3, 1, 4)
+            .reshape(1, 3, _UNPATCH_MAX_PIXELS_SIDE, _UNPATCH_MAX_PIXELS_SIDE)
+            .contiguous()
+        )
+        return canvas, (grid_h * _UNPATCH_PATCH_SIZE).to(torch.float32), (grid_w * _UNPATCH_PATCH_SIZE).to(torch.float32)
+
+    def _encode_vae_canvas(self, img_m11: torch.Tensor) -> torch.Tensor:
+        vae_dtype = self.latents_mean.dtype
+        x5 = img_m11.to(dtype=vae_dtype).unsqueeze(2).contiguous()
+        raw_mu = self.vae.encode(x5).latent_dist.mode()
+        norm_lat = (raw_mu - self.latents_mean) * self.latents_inv_std
+        packed = pack_krea2_latents(norm_lat.squeeze(2), patch_size=self.patch_size).squeeze(0)
+        n_tok = packed.shape[0]
+        if n_tok < self.max_ref_tokens:
+            pad = torch.zeros((self.max_ref_tokens - n_tok, self.packed_latent_dim), dtype=packed.dtype, device=packed.device)
+            return torch.cat((packed, pad), dim=0)
+        return packed[: self.max_ref_tokens]
+
+    def forward(
+        self,
+        pixels: torch.Tensor,
+        metadata: Cosmos3VisionMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode one image into `(vit_features[F, (1+D)*H], vae_latents[max_ref, 64], vae_grid[2])`."""
+        vit_features = self.vit(pixels, metadata)
+        canvas, act_h, act_w = self._unpatch_to_canvas(pixels, metadata.position_ids, metadata.num_patches)
+        log_aspect = torch.log(act_w / act_h.clamp_min(1.0))
+        best_idx = torch.argmin((self.canvas_log_aspects - log_aspect).abs()).reshape(1)
+
+        h_scale = act_h / float(_UNPATCH_MAX_PIXELS_SIDE)
+        w_scale = act_w / float(_UNPATCH_MAX_PIXELS_SIDE)
+        vae_dtype = self.latents_mean.dtype
+        out_lat = torch.zeros((self.max_ref_tokens, self.packed_latent_dim), dtype=vae_dtype, device=pixels.device)
+        for idx, (cw, ch) in enumerate(self.ref_canvases):
+            gy = getattr(self, f"gy_{idx}")
+            gx = getattr(self, f"gx_{idx}")
+            norm_y = (gy * h_scale) * 2.0 - 1.0
+            norm_x = (gx * w_scale) * 2.0 - 1.0
+            grid = torch.stack((norm_x.expand(1, ch, cw), norm_y.expand(1, ch, cw)), dim=-1)
+            img = F.grid_sample(canvas, grid, mode="bilinear", padding_mode="border", align_corners=False)
+            encoded = self._encode_vae_canvas(img)
+            out_lat = torch.where((best_idx == idx).view(1, 1), encoded, out_lat)
+
+        grid_hw = self.ref_grids_table.index_select(0, best_idx).squeeze(0)
+        return vit_features, out_lat, grid_hw
+
+
+class Krea2EditTextEncoder(nn.Module):
+    """Grounded Qwen3-VL text encoder with deepstack vision injection and `text_fusion` + `txt_in`."""
+
+    def __init__(
+        self,
+        text_encoder: nn.Module,
+        transformer: Krea2Transformer2DModel,
+        *,
+        max_text_tokens: int = DEFAULT_MAX_TEXT_TOKENS,
+        select_layers: Sequence[int] = TEXT_SELECT_LAYERS,
+        prefix_len: int = PROMPT_PREFIX_TOKENS,
+        pad_token_id: int = DEFAULT_PAD_TOKEN_ID,
+        suffix_token_ids: Sequence[int] = DEFAULT_SUFFIX_TOKEN_IDS,
+        num_deepstack_layers: int = 3,
+    ) -> None:
+        super().__init__()
+        lm = getattr(getattr(text_encoder, "model", text_encoder), "language_model", None)
+        if lm is None or not hasattr(lm, "layers"):
+            raise TypeError("expected Qwen3VLModel with `language_model`")
+        taps = tuple(int(i) for i in select_layers)
+        if not taps or min(taps) < 0 or max(taps) >= len(lm.layers):
+            raise ValueError(f"select_layers {taps!r} invalid for {len(lm.layers)} layers")
+
+        self.select_layers = taps
+        self.select_set = frozenset(taps)
+        self.prefix_len = int(prefix_len)
+        suffix = tuple(int(t) for t in suffix_token_ids)
+        self.suffix_len = len(suffix)
+        self.max_text_tokens = int(max_text_tokens)
+        self.max_middle_tokens = self.max_text_tokens - self.suffix_len
+        self.pad_token_id = int(pad_token_id)
+        self.text_hidden_dim = int(lm.config.hidden_size)
+        self.hidden_size = int(transformer.hidden_size)
+        self.num_deepstack_layers = int(num_deepstack_layers)
+
+        self.embed_tokens = lm.embed_tokens
+        self.rotary_emb = lm.rotary_emb
+        self.layers = nn.ModuleList(list(lm.layers[: max(taps)]))
+        self.text_fusion = transformer.text_fusion
+        self.txt_in = transformer.txt_in
+        self.register_buffer("suffix_ids", torch.tensor(suffix, dtype=torch.long), persistent=False)
+
+    def _run_grounded_pass(
+        self,
+        ids_mid: torch.Tensor,
+        valid_mid: torch.Tensor,
+        vis_mid: torch.Tensor,
+        vit_features: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one grounded Qwen3-VL + `text_fusion` + `txt_in` pass returning `(embeds, raw_len)`."""
+        device = ids_mid.device
+        middle_cap = ids_mid.shape[0]
+        suffix_valid = torch.ones((self.suffix_len,), dtype=torch.bool, device=device)
+        full_ids = torch.cat((ids_mid, self.suffix_ids), dim=0)
+        full_mask = torch.cat((valid_mid, suffix_valid), dim=0)
+        full_vis = torch.cat((vis_mid, torch.full((self.suffix_len,), -1, dtype=torch.int32, device=device)), dim=0)
+
+        emb = self.embed_tokens(full_ids.unsqueeze(0))  # (1, seq, D)
+        seq_len = full_ids.shape[0]
+        feat_cap = vit_features.shape[0]
+        vis_hit = (full_vis >= 0) & full_mask
+        safe_vis = full_vis.clamp(0, max(0, feat_cap - 1)).to(torch.long)
+        d = self.text_hidden_dim
+        if feat_cap > 0:
+            merged_vis = vit_features[:, :d].to(dtype=emb.dtype).index_select(0, safe_vis).unsqueeze(0)
+            emb = torch.where(vis_hit.view(1, seq_len, 1), merged_vis, emb)
+
+        pos_1d = (full_mask.to(torch.long).cumsum(dim=-1) - 1).clamp(min=0).unsqueeze(0)
+        mrope_pos = pos_1d.unsqueeze(0).expand(3, 1, -1)
+        position_embeddings = self.rotary_emb(emb, mrope_pos)
+
+        seq_idx = torch.arange(seq_len, device=device, dtype=torch.long)
+        causal = seq_idx.unsqueeze(0) <= seq_idx.unsqueeze(1)
+        allow = causal.unsqueeze(0).unsqueeze(0) & full_mask.view(1, 1, 1, seq_len)
+        allow = allow | torch.eye(seq_len, device=device, dtype=torch.bool).unsqueeze(0).unsqueeze(0)
+        attn_bias = torch.zeros((1, 1, seq_len, seq_len), dtype=emb.dtype, device=device).masked_fill(
+            ~allow, torch.finfo(emb.dtype).min
+        )
+
+        hidden = emb
+        tapped: dict[int, torch.Tensor] = {}
+        if 0 in self.select_set:
+            tapped[0] = hidden
+        num_ds_available = (vit_features.shape[1] // d) - 1 if feat_cap > 0 else 0
+        for idx, layer in enumerate(self.layers, start=1):
+            hidden = layer(
+                hidden,
+                attention_mask=attn_bias,
+                position_ids=pos_1d,
+                past_key_values=None,
+                position_embeddings=position_embeddings,
+            )
+            # Qwen3-VL injects deepstack features after decoder layers 0, 1, 2 (idx 1, 2, 3).
+            ds_slot = idx - 1
+            if feat_cap > 0 and ds_slot < self.num_deepstack_layers and ds_slot < num_ds_available:
+                ds_slice = vit_features[:, (1 + ds_slot) * d : (2 + ds_slot) * d].to(dtype=hidden.dtype)
+                ds_gathered = ds_slice.index_select(0, safe_vis).unsqueeze(0)
+                hidden = hidden + torch.where(vis_hit.view(1, seq_len, 1), ds_gathered, torch.zeros_like(ds_gathered))
+            if idx in self.select_set:
+                tapped[idx] = hidden
+
+        stacked = torch.stack([tapped[i] for i in self.select_layers], dim=2)[:, self.prefix_len :, :, :]
+        key_mask = full_mask[self.prefix_len :].unsqueeze(0)
+        fusion_dtype = self.txt_in.linear_1.weight.dtype
+        fused = self.text_fusion(stacked.to(fusion_dtype), attention_mask=key_mask[:, None, None, :])
+        projected = self.txt_in(fused)
+
+        # Pad middle between live user tokens and the 5 trailing suffix tokens.
+        compact_len = projected.shape[1]
+        if compact_len < self.max_text_tokens:
+            mid_len = middle_cap - self.prefix_len
+            pad_len = self.max_text_tokens - compact_len
+            mid_part = projected[:, :mid_len, :]
+            suf_part = projected[:, mid_len:, :]
+            pad = torch.zeros((1, pad_len, projected.shape[-1]), dtype=projected.dtype, device=device)
+            projected = torch.cat((mid_part, pad, suf_part), dim=1).contiguous()
+        eff_len = valid_mid.sum().clamp(min=self.prefix_len, max=middle_cap).to(torch.int32).reshape(1, 1)
+        return projected, eff_len
+
+    def forward(
+        self,
+        raw_ids: torch.Tensor,
+        raw_len: torch.Tensor,
+        raw_vis: torch.Tensor,
+        vit_features: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return `(cond_embeds, cond_len, uncond_embeds, uncond_len)` with grounded unconditional CFG."""
+        bucket_len = raw_ids.shape[0]
+        device = raw_ids.device
+        middle_cap = min(bucket_len, self.prefix_len + self.max_middle_tokens)
+        pos_mid = torch.arange(middle_cap, device=device, dtype=torch.long)
+        live = raw_len.reshape(()).to(device=device, dtype=torch.long).clamp(min=self.prefix_len, max=middle_cap)
+        valid_mid = pos_mid < live
+        ids_mid = torch.where(valid_mid, raw_ids[:middle_cap].to(torch.long), self.pad_token_id)
+        vis_mid = torch.where(valid_mid, raw_vis[:middle_cap].to(torch.int32), -1)
+
+        cond_emb, cond_len = self._run_grounded_pass(ids_mid, valid_mid, vis_mid, vit_features)
+
+        # Grounded unconditional: keep prefix + vision tokens, drop user text tokens.
+        is_uncond_keep = (pos_mid < self.prefix_len) | (vis_mid >= 0)
+        uncond_valid = is_uncond_keep & valid_mid
+        uncond_ids = torch.where(uncond_valid, ids_mid, self.pad_token_id)
+        uncond_vis = torch.where(uncond_valid, vis_mid, -1)
+        uncond_emb, uncond_len = self._run_grounded_pass(uncond_ids, uncond_valid, uncond_vis, vit_features)
+        return cond_emb, cond_len, uncond_emb, uncond_len
+
+
+class Krea2EditDenoiser(nn.Module):
+    """In-context Krea 2 Edit denoiser: `[text | ref_1(frame=1) | ... | target(frame=0)]` with CFG."""
+
+    def __init__(
+        self,
+        transformer: Krea2Transformer2DModel,
+        *,
+        width: int,
+        height: int,
+        max_text_tokens: int = DEFAULT_MAX_TEXT_TOKENS,
+        max_ref_images: int = 1,
+        max_ref_tokens_per_image: int = MAX_REF_TOKENS_PER_IMAGE,
+        resolutions: tuple[tuple[int, int], ...] | None = None,
+        default_steps: int = 20,
+        max_steps: int = MAX_STEPS,
+        is_distilled: bool = False,
+        mu: float = DISTILLED_TIMESTEP_MU,
+        default_guidance_scale: float = DEFAULT_GUIDANCE_SCALE,
+        scheduler_config: Mapping[str, Any] | None = None,
+        prefix_len: int = PROMPT_PREFIX_TOKENS,
+        suffix_len: int = PROMPT_SUFFIX_TOKENS,
+        patch_size: int = PATCH_SIZE,
+        vae_spatial_compression: int = VAE_SPATIAL_COMPRESSION,
+    ) -> None:
+        super().__init__()
+        canvas_list = ((int(width), int(height)),) if resolutions is None else tuple((int(w), int(h)) for w, h in resolutions)
+        multiple = int(vae_spatial_compression) * int(patch_size)
+        self.transformer = transformer
+        self.resolutions = canvas_list
+        self.width, self.height = canvas_list[0]
+        self.grid_h = self.height // multiple
+        self.grid_w = self.width // multiple
+        self.num_image_tokens = self.grid_h * self.grid_w
+        self.max_text_tokens = int(max_text_tokens)
+        self.max_ref_images = int(max_ref_images)
+        self.max_ref_tokens_per_image = int(max_ref_tokens_per_image)
+        self.max_ref_tokens = self.max_ref_images * self.max_ref_tokens_per_image
+        self.prefix_len = int(prefix_len)
+        self.suffix_len = int(suffix_len)
+        self.max_middle_tokens = self.max_text_tokens - self.suffix_len
+        self.default_steps = int(default_steps)
+        self.max_steps = int(max_steps)
+        self.default_guidance_scale = float(default_guidance_scale)
+        self.patch_dim = int(transformer.config.in_channels)
+
+        sigmas_table, timesteps_table = build_krea2_schedule_tables(
+            max_steps=self.max_steps,
+            mu=mu,
+            is_distilled=is_distilled,
+            image_seq_len=self.num_image_tokens,
+            scheduler_config=scheduler_config,
+        )
+        self.register_buffer("sigmas_table", sigmas_table.contiguous(), persistent=False)
+        self.register_buffer("timesteps_table", timesteps_table.contiguous(), persistent=False)
+        self.register_buffer(
+            "resolution_widths", torch.tensor([w for w, _ in canvas_list], dtype=torch.int32), persistent=False
+        )
+        self.register_buffer(
+            "resolution_heights", torch.tensor([h for _, h in canvas_list], dtype=torch.int32), persistent=False
+        )
+        self.register_buffer(
+            "grid_hw_table",
+            torch.tensor([[h // multiple, w // multiple] for w, h in canvas_list], dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer("text_indices", torch.arange(self.max_text_tokens, dtype=torch.long), persistent=False)
+        self.register_buffer("ref_arange", torch.arange(self.max_ref_tokens_per_image, dtype=torch.long), persistent=False)
+        self.register_buffer("img_arange", torch.arange(self.num_image_tokens, dtype=torch.long), persistent=False)
+        self.register_buffer("image_valid", torch.ones((1, self.num_image_tokens), dtype=torch.bool), persistent=False)
+        self.register_buffer("default_steps_tensor", torch.tensor([self.default_steps], dtype=torch.long), persistent=False)
+
+    def _resolve_schedule_1d(
+        self,
+        step_index: int | torch.Tensor,
+        step_count: int | torch.Tensor | None,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        total = (
+            self.default_steps_tensor
+            if step_count is None
+            else (
+                torch.full((1,), step_count, dtype=torch.long, device=device)
+                if isinstance(step_count, int)
+                else step_count.reshape(1).to(device=device, dtype=torch.long)
+            )
+        ).clamp(1, self.max_steps)
+        idx = (
+            torch.full((1,), step_index, dtype=torch.long, device=device)
+            if isinstance(step_index, int)
+            else step_index.reshape(1).to(device=device, dtype=torch.long)
+        ).clamp(min=0)
+        idx = torch.minimum(idx, total - 1)
+        sig_stride = self.sigmas_table.shape[1]
+        t_stride = self.timesteps_table.shape[1]
+        flat_sig = self.sigmas_table.reshape(-1)
+        sig_pos = total * sig_stride + idx
+        sigma = flat_sig.index_select(0, sig_pos).reshape(())
+        sigma_next = flat_sig.index_select(0, sig_pos + 1).reshape(())
+        t_val = self.timesteps_table.reshape(-1).index_select(0, total * t_stride + idx).reshape(())
+        return t_val, sigma, sigma_next
+
+    def _build_positions_and_ref_mask(
+        self,
+        ref_grids: torch.Tensor | None,
+        ref_count: torch.Tensor | None,
+        image_width: torch.Tensor | None,
+        image_height: torch.Tensor | None,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if len(self.resolutions) == 1 or image_width is None or image_height is None:
+            th = self.grid_hw_table[0, 0]
+            tw = self.grid_hw_table[0, 1]
+        else:
+            w = image_width.reshape(1).to(device=device, dtype=torch.int32)
+            h = image_height.reshape(1).to(device=device, dtype=torch.int32)
+            matches = (self.resolution_widths == w) & (self.resolution_heights == h)
+            idx = torch.arange(len(self.resolutions), dtype=torch.long, device=device)
+            sel = torch.where(matches, idx, torch.zeros_like(idx)).amax().reshape(1)
+            hw = self.grid_hw_table.index_select(0, sel).squeeze(0)
+            th, tw = hw[0], hw[1]
+
+        txt_pos = torch.zeros((self.max_text_tokens, 3), dtype=torch.float32, device=device)
+        rc = (
+            torch.zeros((1,), dtype=torch.long, device=device)
+            if ref_count is None
+            else ref_count.reshape(1).to(device=device, dtype=torch.long)
+        )
+        ref_pos_parts: list[torch.Tensor] = []
+        ref_valid_parts: list[torch.Tensor] = []
+        for i in range(self.max_ref_images):
+            active = (rc > i).reshape(1)
+            if ref_grids is None:
+                gh = torch.zeros((), dtype=torch.long, device=device)
+                gw = torch.zeros((), dtype=torch.long, device=device)
+            else:
+                gh = ref_grids[i, 0].to(device=device, dtype=torch.long).clamp(min=0)
+                gw = ref_grids[i, 1].to(device=device, dtype=torch.long).clamp(min=0)
+            n_tok = (gh * gw).clamp(0, self.max_ref_tokens_per_image)
+            slot_valid = active & (self.ref_arange < n_tok)
+            safe_gw = gw.clamp(min=1)
+            rh = (self.ref_arange // safe_gw).to(torch.float32)
+            rw = (self.ref_arange % safe_gw).to(torch.float32)
+            # Centered stride-1 offset matching comfyui-krea2edit `_imgids_offset`.
+            off_h = ((th - gh.to(torch.float32)) * 0.5).clamp(min=0.0)
+            off_w = ((tw - gw.to(torch.float32)) * 0.5).clamp(min=0.0)
+            rf = torch.full_like(rh, float(i + 1))
+            pos_i = torch.stack((rf, rh + off_h, rw + off_w), dim=-1)
+            pos_i = torch.where(slot_valid.unsqueeze(-1), pos_i, torch.zeros_like(pos_i))
+            ref_pos_parts.append(pos_i)
+            ref_valid_parts.append(slot_valid)
+
+        safe_tw = tw.to(torch.long).clamp(min=1)
+        ih = (self.img_arange // safe_tw).to(torch.float32)
+        iw = (self.img_arange % safe_tw).to(torch.float32)
+        img_pos = torch.stack((torch.zeros_like(ih), ih, iw), dim=-1)
+
+        pos_ids = torch.cat((txt_pos, *ref_pos_parts, img_pos), dim=0)
+        ref_valid = torch.cat(ref_valid_parts, dim=0).unsqueeze(0)
+        return pos_ids, ref_valid
+
+    def _run_dit(
+        self,
+        latents: torch.Tensor,
+        prompt_embeds: torch.Tensor,
+        text_length: torch.Tensor | None,
+        ref_latents: torch.Tensor | None,
+        ref_valid: torch.Tensor,
+        image_rotary_emb: tuple[torch.Tensor, torch.Tensor],
+        timestep_f32: torch.Tensor,
+    ) -> torch.Tensor:
+        batch_size = latents.shape[0]
+        device = latents.device
+        model_dtype = self.transformer.img_in.weight.dtype
+        timestep = timestep_f32.reshape(1).expand(batch_size).to(model_dtype)
+        temb = self.transformer.time_embed(timestep, dtype=model_dtype)
+        temb_mod = self.transformer.time_mod_proj(F.gelu(temb, approximate="tanh"))
+
+        if text_length is not None:
+            raw_len = text_length.to(device=device, dtype=torch.long).reshape(-1)
+            if raw_len.numel() == 1:
+                raw_len = raw_len.expand(batch_size)
+            live_user = (raw_len - self.prefix_len).clamp(min=0, max=self.max_middle_tokens)
+            txt_mask = (self.text_indices.unsqueeze(0) < live_user.unsqueeze(1)) | (
+                self.text_indices.unsqueeze(0) >= self.max_middle_tokens
+            )
+        else:
+            txt_mask = torch.ones((batch_size, self.max_text_tokens), dtype=torch.bool, device=device)
+
+        ref_in = (
+            torch.zeros((batch_size, self.max_ref_tokens, self.patch_dim), dtype=model_dtype, device=device)
+            if ref_latents is None
+            else ref_latents.to(dtype=model_dtype)
+        )
+        ref_tokens = self.transformer.img_in(ref_in)
+        img_tokens = self.transformer.img_in(latents.to(dtype=model_dtype))
+        hidden = torch.cat((prompt_embeds.to(dtype=model_dtype), ref_tokens, img_tokens), dim=1)
+        attn_mask = torch.cat((txt_mask, ref_valid.expand(batch_size, -1), self.image_valid.expand(batch_size, -1)), dim=1)[
+            :, None, None, :
+        ]
+
+        for block in self.transformer.transformer_blocks:
+            hidden = block(hidden, temb_mod, image_rotary_emb, attn_mask)
+
+        target_hidden = hidden[:, self.max_text_tokens + self.max_ref_tokens :]
+        return self.transformer.final_layer(target_hidden, temb).to(torch.float32)
+
+    def predict_velocity(
+        self,
+        latents: torch.Tensor,
+        prompt_embeds: torch.Tensor,
+        step_index: int | torch.Tensor,
+        *,
+        text_length: torch.Tensor | None = None,
+        uncond_prompt_embeds: torch.Tensor | None = None,
+        uncond_text_length: torch.Tensor | None = None,
+        ref_latents: torch.Tensor | None = None,
+        ref_grids: torch.Tensor | None = None,
+        ref_count: torch.Tensor | None = None,
+        image_width: torch.Tensor | None = None,
+        image_height: torch.Tensor | None = None,
+        step_count: int | torch.Tensor | None = None,
+        guidance_scale: torch.Tensor | float | None = None,
+    ) -> torch.Tensor:
+        device = latents.device
+        t_val, _, _ = self._resolve_schedule_1d(step_index, step_count, device)
+        pos_ids, ref_valid = self._build_positions_and_ref_mask(ref_grids, ref_count, image_width, image_height, device)
+        cos, sin = self.transformer.rotary_emb(pos_ids)
+        rotary = (cos.to(torch.float32), sin.to(torch.float32))
+        v_cond = self._run_dit(latents, prompt_embeds, text_length, ref_latents, ref_valid, rotary, t_val)
+        if uncond_prompt_embeds is None:
+            return v_cond
+        v_uncond = self._run_dit(latents, uncond_prompt_embeds, uncond_text_length, ref_latents, ref_valid, rotary, t_val)
+        if guidance_scale is None:
+            scale = v_cond.new_tensor(self.default_guidance_scale)
+        elif isinstance(guidance_scale, (int, float)):
+            scale = v_cond.new_tensor(float(guidance_scale))
+        else:
+            scale = guidance_scale.reshape(()).to(device=device, dtype=torch.float32)
+        return v_uncond + scale * (v_cond - v_uncond)
+
+    def forward(
+        self,
+        latents: torch.Tensor,
+        prompt_embeds: torch.Tensor,
+        step_index: int | torch.Tensor,
+        *,
+        text_length: torch.Tensor | None = None,
+        uncond_prompt_embeds: torch.Tensor | None = None,
+        uncond_text_length: torch.Tensor | None = None,
+        ref_latents: torch.Tensor | None = None,
+        ref_grids: torch.Tensor | None = None,
+        ref_count: torch.Tensor | None = None,
+        image_width: torch.Tensor | None = None,
+        image_height: torch.Tensor | None = None,
+        step_count: int | torch.Tensor | None = None,
+        guidance_scale: torch.Tensor | float | None = None,
+    ) -> torch.Tensor:
+        velocity = self.predict_velocity(
+            latents,
+            prompt_embeds,
+            step_index,
+            text_length=text_length,
+            uncond_prompt_embeds=uncond_prompt_embeds,
+            uncond_text_length=uncond_text_length,
+            ref_latents=ref_latents,
+            ref_grids=ref_grids,
+            ref_count=ref_count,
+            image_width=image_width,
+            image_height=image_height,
+            step_count=step_count,
+            guidance_scale=guidance_scale,
+        )
+        _, sigma, sigma_next = self._resolve_schedule_1d(step_index, step_count, latents.device)
+        dt = (sigma_next - sigma).view(1, 1, 1)
+        return (latents.to(torch.float32) + dt * velocity).contiguous()
