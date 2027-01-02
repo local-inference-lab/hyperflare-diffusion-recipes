@@ -17,15 +17,17 @@ import torch.nn.functional as F
 from hyperflare_diffusion_recipes.cli import main as cli_main
 from hyperflare_diffusion_recipes.cli import parse_args
 from hyperflare_diffusion_recipes.components.adapter import (
+    DiffPatch,
     LokrPatch,
     LoraPatch,
+    _apply_dora_dense_inplace,
     _apply_mxfp8_patch_inplace,
     _kronecker_product,
     _mxfp8_accumulate_to_staging,
     _mxfp8_begin_to_staging,
     _mxfp8_commit_from_staging,
-    parse_adapter_state_dict,
     load_adapter_patches,
+    parse_adapter_state_dict,
     resolve_base_views,
     resolve_recipe_key_normalizer,
 )
@@ -592,3 +594,351 @@ def test_cli_export_adapter_help_imports_no_heavy_modules():
     proc = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     assert "export-adapter" in proc.stdout
+
+
+def test_parse_dora_variants_and_fail_closed():
+    tensors = {
+        "diffusion_model.blocks.0.attn.gate.lora_A.weight": torch.randn(8, 32),
+        "diffusion_model.blocks.0.attn.gate.lora_B.weight": torch.randn(64, 8),
+        "diffusion_model.blocks.0.attn.gate.magnitude": torch.rand(64) + 0.5,
+        "transformer.img_in.lora_down.weight": torch.randn(4, 16),
+        "transformer.img_in.lora_up.weight": torch.randn(32, 4),
+        "transformer.img_in.dora_scale": torch.rand(32, 1) + 0.5,
+        "base_model.model.transformer.conv_in.lora_A.default.weight": torch.randn(4, 8, 1, 1),
+        "base_model.model.transformer.conv_in.lora_B.default.weight": torch.randn(16, 4, 1, 1),
+        "base_model.model.transformer.conv_in.lora_magnitude_vector.default.weight": torch.rand(16, 1, 1, 1) + 0.5,
+        "transformer.proj.lokr_w1": torch.randn(2, 2),
+        "transformer.proj.lokr_w2": torch.randn(8, 4),
+        "transformer.proj.dora_scale": torch.rand(16) + 0.5,
+    }
+    patches = {p.target_key: p for p in parse_adapter_state_dict(tensors)}
+    assert len(patches) == 4
+    assert isinstance(patches["diffusion_model.blocks.0.attn.gate"], LoraPatch)
+    assert patches["diffusion_model.blocks.0.attn.gate"].dora_scale is not None
+    assert patches["diffusion_model.blocks.0.attn.gate"].dora_scale.shape == (64,)
+    assert patches["transformer.img_in"].dora_scale is not None
+    assert patches["transformer.img_in"].dora_scale.shape == (32,)
+    assert patches["transformer.conv_in"].dora_scale is not None
+    assert patches["transformer.conv_in"].dora_scale.shape == (16,)
+    assert isinstance(patches["transformer.proj"], LokrPatch)
+    assert patches["transformer.proj"].dora_scale is not None
+    assert patches["transformer.proj"].dora_scale.shape == (16,)
+
+    # Orphan magnitude without weight patch
+    with pytest.raises(UsageError, match="requires a LoRA or LoKR weight patch"):
+        parse_adapter_state_dict({"transformer.img_in.magnitude": torch.ones(32)})
+    # Length mismatch
+    with pytest.raises(UsageError, match="does not match delta output dimension"):
+        parse_adapter_state_dict({
+            "transformer.img_in.lora_A.weight": torch.zeros(4, 16),
+            "transformer.img_in.lora_B.weight": torch.zeros(32, 4),
+            "transformer.img_in.magnitude": torch.ones(16),
+        })
+    # Non-singleton trailing dimension
+    with pytest.raises(UsageError, match="broadcastable"):
+        parse_adapter_state_dict({
+            "transformer.img_in.lora_A.weight": torch.zeros(4, 16),
+            "transformer.img_in.lora_B.weight": torch.zeros(32, 4),
+            "transformer.img_in.dora_scale": torch.ones(32, 2),
+        })
+    # DoRA magnitude on full weight diff
+    with pytest.raises(UsageError, match="not supported on full weight-diff"):
+        parse_adapter_state_dict({
+            "transformer.img_in.diff": torch.zeros(32, 16),
+            "transformer.img_in.magnitude": torch.ones(32),
+        })
+
+
+def test_parse_diff_and_diff_b_standalone_and_paired():
+    tensors = {
+        "diffusion_model.first.diff_b": torch.randn(64),
+        "diffusion_model.blocks.0.attn.wq.lora_down.weight": torch.randn(8, 32),
+        "diffusion_model.blocks.0.attn.wq.lora_up.weight": torch.randn(64, 8),
+        "diffusion_model.blocks.0.attn.wq.diff_b": torch.randn(64),
+        "transformer.out.diff": torch.randn(16, 32),
+    }
+    patches = parse_adapter_state_dict(tensors)
+    by_key_param = {(p.target_key, p.target_param): p for p in patches}
+    assert len(by_key_param) == 4
+
+    bias_only = by_key_param[("diffusion_model.first", "bias")]
+    assert isinstance(bias_only, DiffPatch)
+    assert bias_only.dora_scale is None
+    assert bias_only.delta_shape == (64,)
+
+    paired_w = by_key_param[("diffusion_model.blocks.0.attn.wq", "weight")]
+    paired_b = by_key_param[("diffusion_model.blocks.0.attn.wq", "bias")]
+    assert isinstance(paired_w, LoraPatch)
+    assert paired_w.target_param == "weight"
+    assert isinstance(paired_b, DiffPatch)
+    assert paired_b.delta_shape == (64,)
+
+    diff_w = by_key_param[("transformer.out", "weight")]
+    assert isinstance(diff_w, DiffPatch)
+    assert diff_w.delta_shape == (16, 32)
+
+    with pytest.raises(UsageError, match="unsupported DiffPatch target_param"):
+        DiffPatch("transformer.first", torch.zeros(16), target_param="invalid")
+
+    with pytest.raises(UsageError, match="at least 1D"):
+        parse_adapter_state_dict({"transformer.first.diff_b": torch.tensor(1.0)})
+    with pytest.raises(UsageError, match="alpha tensor is not supported for bias-diff-only"):
+        parse_adapter_state_dict({
+            "transformer.first.diff_b": torch.zeros(16),
+            "transformer.first.alpha": torch.tensor(8.0),
+        })
+    with pytest.raises(UsageError, match="alpha tensor is not supported for weight-diff"):
+        parse_adapter_state_dict({
+            "transformer.first.diff": torch.zeros(16, 8),
+            "transformer.first.alpha": torch.tensor(8.0),
+        })
+
+
+def test_resolve_base_views_diff_b_and_paired_lora_with_krea2_normalizer():
+    base_allocs = [{"index": 0, "name": "device-0", "address": 0x800_0000_0000, "nbytes": 1 << 24}]
+    base_views = [
+        {
+            "name": "dit.img_in.bias",
+            "dtype": "bfloat16",
+            "shape": [64],
+            "stride": [1],
+            "allocation_name": "device-0",
+            "memory": "device",
+            "offset": 0,
+            "nbytes": 64 * 2,
+            "storage_class": "weights",
+            "packing": None,
+        },
+        {
+            "name": "dit.transformer_blocks[0].attn.to_q.weight",
+            "dtype": "bfloat16",
+            "shape": [64, 32],
+            "stride": [32, 1],
+            "allocation_name": "device-0",
+            "memory": "device",
+            "offset": 4096,
+            "nbytes": 64 * 32 * 2,
+            "storage_class": "weights",
+            "packing": None,
+        },
+        {
+            "name": "dit.transformer_blocks[0].attn.to_q.bias",
+            "dtype": "bfloat16",
+            "shape": [64],
+            "stride": [1],
+            "allocation_name": "device-0",
+            "memory": "device",
+            "offset": 16384,
+            "nbytes": 64 * 2,
+            "storage_class": "weights",
+            "packing": None,
+        },
+    ]
+    patches = parse_adapter_state_dict({
+        "diffusion_model.first.diff_b": torch.randn(64),
+        "diffusion_model.blocks.0.attn.wq.lora_down.weight": torch.randn(4, 32),
+        "diffusion_model.blocks.0.attn.wq.lora_up.weight": torch.randn(64, 4),
+        "diffusion_model.blocks.0.attn.wq.diff_b": torch.randn(64),
+    })
+    normalizer = resolve_recipe_key_normalizer({"recipe": "krea2"}, "krea/Krea-2-Turbo")
+    matched = resolve_base_views(patches, base_views, base_allocs, key_normalizer=normalizer)
+    assert [m.view["name"] for m in matched] == [
+        "dit.img_in.bias",
+        "dit.transformer_blocks[0].attn.to_q.weight",
+        "dit.transformer_blocks[0].attn.to_q.bias",
+    ]
+
+
+def test_apply_dora_dense_inplace_cpu_math():
+    torch.manual_seed(7)
+    for shape in ((64, 32), (16, 8, 3, 3)):
+        w0 = torch.randn(shape, dtype=torch.float32) * 0.1
+        # Include an exact zero row to verify clamp_min(1e-8) avoids NaN/Inf.
+        w0[0].zero_()
+        delta = torch.randn(shape, dtype=torch.float32) * 0.03
+        delta[0].zero_()
+        m = w0.flatten(1).norm(dim=1) + torch.rand(shape[0]) * 0.2
+        m[0] = 0.0
+
+        v = w0 + delta
+        v_norm = torch.linalg.vector_norm(v.flatten(1), dim=1).clamp_min(1e-8)
+        dora_full = v * (m / v_norm).reshape(shape[0], *([1] * (len(shape) - 1)))
+
+        for s in (0.0, 0.5, 1.0, -0.5):
+            got = w0.clone()
+            delta_before = delta.clone()
+            _apply_dora_dense_inplace(got, delta, m, torch.tensor([s], dtype=torch.float32))
+            assert torch.equal(delta, delta_before)
+            expected = w0 + s * (dora_full - w0)
+            assert torch.isfinite(got).all()
+            if s == 0.0:
+                assert torch.equal(got, w0)
+            else:
+                assert torch.allclose(got, expected, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+def test_dense_dora_and_diff_cuda_graph_capture_and_replay():
+    import ctypes
+
+    libcuda = ctypes.CDLL("libcuda.so.1")
+    libcuda.cuGraphGetNodes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    libcuda.cuGraphGetNodes.restype = ctypes.c_int
+    libcuda.cuGraphNodeGetType.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    libcuda.cuGraphNodeGetType.restype = ctypes.c_int
+    device = torch.device("cuda:0")
+    torch.manual_seed(23)
+
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        w0 = torch.randn((128, 64), dtype=dtype, device=device) * 0.1
+        b0 = torch.randn((128,), dtype=dtype, device=device) * 0.1
+        a = torch.randn((8, 64), dtype=dtype, device=device) * 0.05
+        b = torch.randn((128, 8), dtype=dtype, device=device) * 0.05
+        m = (w0.float().norm(dim=1) * 1.15).contiguous()
+        diff_b = torch.randn((128,), dtype=dtype, device=device) * 0.02
+        scale_buf = torch.tensor([0.85], dtype=torch.float32, device=device)
+
+        w_graph = w0.clone()
+        b_graph = b0.clone()
+
+        def _run():
+            _apply_dora_dense_inplace(w_graph, torch.mm(b, a), m, scale_buf)
+            b_graph.addcmul_(diff_b, scale_buf.to(dtype))
+
+        stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(stream):
+            _run()
+        stream.synchronize()
+
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(graph, stream=stream):
+            _run()
+        torch.cuda.synchronize(device)
+
+        # Ensure every captured node is a kernel node (type 0): memcpy/memset nodes cannot
+        # target excluded external base-core VAs during heliopause graph export.
+        raw_graph = ctypes.c_void_p(graph.raw_cuda_graph())
+        node_count = ctypes.c_size_t(0)
+        assert libcuda.cuGraphGetNodes(raw_graph, None, ctypes.byref(node_count)) == 0
+        nodes = (ctypes.c_void_p * node_count.value)()
+        assert libcuda.cuGraphGetNodes(raw_graph, nodes, ctypes.byref(node_count)) == 0
+        node_types = []
+        for idx in range(node_count.value):
+            node_type = ctypes.c_int(0)
+            assert libcuda.cuGraphNodeGetType(nodes[idx], ctypes.byref(node_type)) == 0
+            node_types.append(node_type.value)
+        assert node_types and all(t == 0 for t in node_types), f"{dtype}: unexpected graph node types {node_types}"
+
+        for s in (0.0, 0.5, 1.0, -0.5):
+            w_graph.copy_(w0)
+            b_graph.copy_(b0)
+            scale_buf.fill_(s)
+            graph.replay()
+            torch.cuda.synchronize(device)
+
+            w_ref = w0.clone()
+            b_ref = b0.clone()
+            _apply_dora_dense_inplace(w_ref, torch.mm(b, a), m, torch.tensor([s], device=device))
+            b_ref.addcmul_(diff_b, torch.tensor([s], dtype=dtype, device=device))
+            assert torch.equal(w_graph, w_ref)
+            assert torch.equal(b_graph, b_ref)
+            if s == 0.0:
+                assert torch.equal(w_graph, w0)
+                assert torch.equal(b_graph, b0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+def test_mxfp8_staged_dora_and_lora_graph_capture_and_parity():
+    device = torch.device("cuda:0")
+    out_f, in_f = 256, 320
+    k_pad = ((in_f + 127) // 128) * 128
+    m_tiles = math.ceil(out_f / 128)
+    k_tiles = math.ceil(k_pad / 128)
+    torch.manual_seed(41)
+
+    w0 = torch.randn((out_f, in_f), dtype=torch.bfloat16, device=device) * 0.1
+    vals_base = torch.zeros((out_f, k_pad), dtype=torch.float8_e4m3fn, device=device)
+    s_base = torch.full((1, m_tiles, k_tiles, 32, 4, 4), 127, dtype=torch.uint8, device=device)
+    _apply_mxfp8_patch_inplace(vals_base, s_base, w0, torch.tensor([1.0], device=device), in_f)
+
+    a_lora = torch.randn((8, in_f), dtype=torch.bfloat16, device=device) * 0.02
+    b_lora = torch.randn((out_f, 8), dtype=torch.bfloat16, device=device) * 0.02
+    a_dora = torch.randn((8, in_f), dtype=torch.bfloat16, device=device) * 0.02
+    b_dora = torch.randn((out_f, 8), dtype=torch.bfloat16, device=device) * 0.02
+    m_dora = (w0.float().norm(dim=1) * 1.1).contiguous()
+    scale_lora = torch.tensor([0.5], dtype=torch.float32, device=device)
+    scale_dora = torch.tensor([0.75], dtype=torch.float32, device=device)
+
+    shared_staging = torch.empty((out_f * k_pad,), dtype=torch.float32, device=device)
+    staged_2d = shared_staging.view(out_f, k_pad)
+
+    vals_g = vals_base.clone()
+    s_g = s_base.clone()
+
+    def _run_staged():
+        _mxfp8_begin_to_staging(vals_g, s_g, staged_2d)
+        _mxfp8_accumulate_to_staging(staged_2d, torch.mm(b_lora, a_lora), scale_lora, in_f)
+        _mxfp8_accumulate_to_staging(staged_2d, torch.mm(b_dora, a_dora), scale_dora, in_f, m_dora)
+        _mxfp8_commit_from_staging(staged_2d, vals_g, s_g, in_f)
+
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream):
+        _run_staged()
+    stream.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        _run_staged()
+    torch.cuda.synchronize(device)
+
+    # Zero-scale parity: preserves base MXFP8 weights bit-exact in dequantized value.
+    vals_g.copy_(vals_base)
+    s_g.copy_(s_base)
+    scale_lora.fill_(0.0)
+    scale_dora.fill_(0.0)
+    graph.replay()
+    torch.cuda.synchronize(device)
+
+    deq_base = torch.empty((out_f, k_pad), dtype=torch.float32, device=device)
+    deq_zero = torch.empty((out_f, k_pad), dtype=torch.float32, device=device)
+    _mxfp8_begin_to_staging(vals_base, s_base, deq_base)
+    _mxfp8_begin_to_staging(vals_g, s_g, deq_zero)
+    assert torch.equal(deq_zero, deq_base)
+
+    # Stacked LoRA + DoRA graph replay matches an independent FP32 reference (and differs from LoRA-only).
+    vals_g.copy_(vals_base)
+    s_g.copy_(s_base)
+    scale_lora.fill_(0.5)
+    scale_dora.fill_(0.75)
+    graph.replay()
+    torch.cuda.synchronize(device)
+
+    ref_stage = torch.empty((out_f, k_pad), dtype=torch.float32, device=device)
+    _mxfp8_begin_to_staging(vals_base, s_base, ref_stage)
+    ref_stage[:, :in_f] += 0.5 * torch.mm(b_lora, a_lora).float()
+
+    vals_lora_only = vals_base.clone()
+    s_lora_only = s_base.clone()
+    _mxfp8_commit_from_staging(ref_stage, vals_lora_only, s_lora_only, in_f)
+    assert not torch.equal(vals_g.view(torch.uint8), vals_lora_only.view(torch.uint8))
+
+    w_sl = ref_stage[:, :in_f]
+    v_ref = w_sl + torch.mm(b_dora, a_dora).float()
+    v_norm = torch.linalg.vector_norm(v_ref, dim=1).clamp_min(1e-8)
+    dora_full = v_ref * (m_dora / v_norm).unsqueeze(1)
+    ref_stage[:, :in_f] = w_sl + 0.75 * (dora_full - w_sl)
+
+    assert torch.allclose(staged_2d, ref_stage, atol=1e-5, rtol=1e-5)
+
+    deq_g = torch.empty((out_f, k_pad), dtype=torch.float32, device=device)
+    _mxfp8_begin_to_staging(vals_g, s_g, deq_g)
+    rel_err = (deq_g[:, :in_f] - ref_stage[:, :in_f]).norm() / ref_stage[:, :in_f].norm()
+    assert rel_err.item() < 0.06
+    assert deq_g[:, in_f:].abs().max().item() == 0.0

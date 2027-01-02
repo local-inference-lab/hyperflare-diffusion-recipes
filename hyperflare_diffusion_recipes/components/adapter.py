@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline preparation and signed core export for diffusion LoRA and LoKR adapters."""
+"""Offline preparation and signed core export for diffusion LoRA, LoKR, DoRA, and diff adapters."""
 
 from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import math
 import os
@@ -68,12 +68,17 @@ _KOHYA_PREFIXES: tuple[tuple[str, str], ...] = (
 
 @dataclass(frozen=True)
 class LoraPatch:
-    """Normalized low-rank additive weight delta `alpha_scale * (B @ A)`."""
+    """Normalized low-rank additive weight delta `alpha_scale * (B @ A)` with optional DoRA magnitude."""
 
     target_key: str
     lora_a: torch.Tensor
     lora_b: torch.Tensor
     alpha_scale: float
+    dora_scale: torch.Tensor | None = None
+
+    @property
+    def target_param(self) -> str:
+        return "weight"
 
     @property
     def delta_shape(self) -> tuple[int, ...]:
@@ -105,6 +110,11 @@ class LokrPatch:
     w2_b: torch.Tensor | None
     t2: torch.Tensor | None
     alpha_scale: float
+    dora_scale: torch.Tensor | None = None
+
+    @property
+    def target_param(self) -> str:
+        return "weight"
 
     @property
     def w1_shape(self) -> tuple[int, int]:
@@ -141,7 +151,31 @@ class LokrPatch:
         )
 
 
-AdapterPatch = LoraPatch | LokrPatch
+@dataclass(frozen=True)
+class DiffPatch:
+    """Direct additive parameter delta targeting a module weight or bias tensor."""
+
+    target_key: str
+    delta: torch.Tensor
+    target_param: str = "weight"
+
+    def __post_init__(self) -> None:
+        if self.target_param not in ("weight", "bias"):
+            raise UsageError(
+                f"unsupported DiffPatch target_param {self.target_param!r} for {self.target_key!r}; "
+                "expected 'weight' or 'bias'"
+            )
+
+    @property
+    def dora_scale(self) -> torch.Tensor | None:
+        return None
+
+    @property
+    def delta_shape(self) -> tuple[int, ...]:
+        return tuple(int(d) for d in self.delta.shape)
+
+
+AdapterPatch = LoraPatch | LokrPatch | DiffPatch
 
 
 @dataclass(frozen=True)
@@ -212,6 +246,11 @@ def _split_adapter_tensor_key(raw_key: str) -> tuple[str, str]:
         (r"\.lora_B(?:\.[^.]+)?\.weight$", "lora_b"),
         (r"\.lora_down(?:\.[^.]+)?\.weight$", "lora_a"),
         (r"\.lora_up(?:\.[^.]+)?\.weight$", "lora_b"),
+        (r"\.dora_scale$", "dora_scale"),
+        (r"\.magnitude$", "dora_scale"),
+        (r"\.lora_magnitude_vector(?:\.[^.]+)?\.weight$", "dora_scale"),
+        (r"\.diff_b$", "diff_b"),
+        (r"\.diff$", "diff"),
         (r"\.lokr_w1$", "lokr_w1"),
         (r"\.lokr_w1_a$", "lokr_w1_a"),
         (r"\.lokr_w1_b$", "lokr_w1_b"),
@@ -228,12 +267,33 @@ def _split_adapter_tensor_key(raw_key: str) -> tuple[str, str]:
     raise UsageError(f"unsupported adapter tensor key {raw_key!r}")
 
 
+def _normalize_dora_scale(
+    module_key: str,
+    dora_scale: torch.Tensor | None,
+    out_features: int,
+) -> torch.Tensor | None:
+    if dora_scale is None:
+        return None
+    if dora_scale.ndim < 1 or any(int(dim) != 1 for dim in dora_scale.shape[1:]):
+        raise UsageError(
+            f"DoRA magnitude for {module_key!r} must be 1D (out_features,) or broadcastable "
+            f"(out_features, 1, ...), got shape {tuple(dora_scale.shape)}"
+        )
+    actual_out = int(dora_scale.shape[0])
+    if actual_out != out_features:
+        raise UsageError(
+            f"DoRA magnitude for {module_key!r} length {actual_out} does not match "
+            f"delta output dimension {out_features}"
+        )
+    return dora_scale.reshape(actual_out)
+
+
 def parse_adapter_state_dict(
     tensors: Mapping[str, torch.Tensor],
     *,
     default_alpha: float | None = None,
 ) -> list[AdapterPatch]:
-    """Parse LoRA and LoKR tensors into normalized additive patch descriptors."""
+    """Parse LoRA, LoKR, DoRA, and parameter-diff tensors into normalized patch descriptors."""
     if default_alpha is not None and not math.isfinite(default_alpha):
         raise UsageError(f"adapter metadata alpha must be finite, got {default_alpha!r}")
     grouped: dict[str, dict[str, torch.Tensor]] = {}
@@ -251,7 +311,39 @@ def parse_adapter_state_dict(
         if alpha_val is not None and not math.isfinite(alpha_val):
             raise UsageError(f"adapter alpha for {module_key!r} must be finite")
 
+        diff_b = roles.pop("diff_b", None)
+        if diff_b is not None:
+            if diff_b.ndim < 1:
+                raise UsageError(
+                    f"bias diff for {module_key!r} must be at least 1D, got shape {tuple(diff_b.shape)}"
+                )
+            patches.append(DiffPatch(module_key, diff_b, target_param="bias"))
+            if not roles:
+                if alpha_tensor is not None:
+                    raise UsageError(
+                        f"alpha tensor is not supported for bias-diff-only module {module_key!r}"
+                    )
+                continue
+
+        dora_raw = roles.pop("dora_scale", None)
         role_names = set(roles.keys())
+        if role_names == {"diff"}:
+            if dora_raw is not None:
+                raise UsageError(
+                    f"DoRA magnitude is not supported on full weight-diff module {module_key!r}"
+                )
+            if alpha_tensor is not None:
+                raise UsageError(
+                    f"alpha tensor is not supported for weight-diff module {module_key!r}"
+                )
+            diff_w = roles["diff"]
+            if diff_w.ndim < 1:
+                raise UsageError(
+                    f"weight diff for {module_key!r} must be at least 1D, got shape {tuple(diff_w.shape)}"
+                )
+            patches.append(DiffPatch(module_key, diff_w, target_param="weight"))
+            continue
+
         if role_names == {"lora_a", "lora_b"}:
             lora_a = roles["lora_a"]
             lora_b = roles["lora_b"]
@@ -270,7 +362,8 @@ def parse_adapter_state_dict(
                     f"4D LoRA {module_key!r} expects B kernel shape (1, 1), got {tuple(lora_b.shape)}"
                 )
             scale = 1.0 if alpha_val is None else (alpha_val / float(rank))
-            patches.append(LoraPatch(module_key, lora_a, lora_b, scale))
+            dora_scale = _normalize_dora_scale(module_key, dora_raw, int(lora_b.shape[0]))
+            patches.append(LoraPatch(module_key, lora_a, lora_b, scale, dora_scale=dora_scale))
             continue
 
         lokr_allowed = {"lokr_w1", "lokr_w1_a", "lokr_w1_b", "lokr_w2", "lokr_w2_a", "lokr_w2_b", "lokr_t2"}
@@ -332,27 +425,33 @@ def parse_adapter_state_dict(
                 scale = 1.0
             else:
                 scale = alpha_val / float(factor_rank)
-            patches.append(
-                LokrPatch(
-                    target_key=module_key,
-                    w1=w1,
-                    w1_a=w1_a,
-                    w1_b=w1_b,
-                    w2=w2,
-                    w2_a=w2_a,
-                    w2_b=w2_b,
-                    t2=t2,
-                    alpha_scale=scale,
-                )
+            lokr_patch = LokrPatch(
+                target_key=module_key,
+                w1=w1,
+                w1_a=w1_a,
+                w1_b=w1_b,
+                w2=w2,
+                w2_a=w2_a,
+                w2_b=w2_b,
+                t2=t2,
+                alpha_scale=scale,
             )
+            dora_scale = _normalize_dora_scale(module_key, dora_raw, int(lokr_patch.delta_shape[0]))
+            if dora_scale is not None:
+                lokr_patch = replace(lokr_patch, dora_scale=dora_scale)
+            patches.append(lokr_patch)
             continue
 
+        if dora_raw is not None:
+            raise UsageError(
+                f"DoRA magnitude for {module_key!r} requires a LoRA or LoKR weight patch"
+            )
         raise UsageError(
             f"unsupported or incomplete adapter tensor group for {module_key!r}: {sorted(role_names)}"
         )
 
     if not patches:
-        raise UsageError("adapter checkpoint contains no supported LoRA or LoKR patches")
+        raise UsageError("adapter checkpoint contains no supported LoRA, LoKR, DoRA, or diff patches")
     return patches
 
 
@@ -580,7 +679,7 @@ def resolve_base_views(
             return str(payload["name"])
         return str(payload[1]["name"])
 
-    def _lookup(target_key: str) -> tuple[str, Any]:
+    def _lookup(target_key: str, *, target_param: str = "weight") -> tuple[str, Any]:
         clean = re.sub(r"\[(\d+)\]", r".\1", target_key)
         if clean.endswith(".weight"):
             clean = clean[: -len(".weight")]
@@ -601,8 +700,14 @@ def resolve_base_views(
                         candidates.append(canonical_prefix + seed[len(alias) :])
                     elif not alias and "." in seed:
                         candidates.append(canonical_prefix + seed)
+        if target_param not in ("weight", "bias"):
+            raise UsageError(
+                f"unsupported target_param {target_param!r} for {target_key!r}; expected 'weight' or 'bias'"
+            )
+        suffix = ".bias" if target_param == "bias" else ""
+        flat_suffix = "_bias" if target_param == "bias" else ""
         for cand in candidates:
-            hits = dotted_index.get(cand)
+            hits = dotted_index.get(cand + suffix)
             if hits:
                 if len(hits) > 1:
                     raise UsageError(
@@ -613,7 +718,7 @@ def resolve_base_views(
         # Kohya/LyCORIS underscore-flattened keys (e.g. lora_unet_transformer_blocks_0_attn_to_q).
         for kohya_prefix, canonical_prefix in _KOHYA_PREFIXES:
             if clean.startswith(kohya_prefix):
-                flat = canonical_prefix.replace(".", "_") + clean[len(kohya_prefix) :]
+                flat = canonical_prefix.replace(".", "_") + clean[len(kohya_prefix) :] + flat_suffix
                 hits = underscore_index.get(flat)
                 if hits:
                     if len(hits) > 1:
@@ -622,7 +727,7 @@ def resolve_base_views(
                             f"{[_entry_label(h) for h in hits]}"
                         )
                     return hits[0]
-        flat_direct = clean.replace(".", "_")
+        flat_direct = clean.replace(".", "_") + flat_suffix
         hits = underscore_index.get(flat_direct)
         if hits:
             if len(hits) > 1:
@@ -632,13 +737,19 @@ def resolve_base_views(
                 )
             return hits[0]
         raise UsageError(
-            f"adapter target {target_key!r} does not match any prepared weight view in the base core"
+            f"adapter target {target_key!r} ({target_param}) does not match any prepared weight view in the base core"
         )
 
     matched: list[MatchedPatch] = []
     seen_views: set[str] = set()
     for patch in patches:
-        kind, payload = _lookup(patch.target_key)
+        target_param = patch.target_param
+        kind, payload = _lookup(patch.target_key, target_param=target_param)
+        if kind == "mxfp8" and target_param == "bias":
+            raise UsageError(
+                f"bias diff patch {patch.target_key!r} cannot target paired MXFP8 weight view "
+                f"{str(payload[1]['name'])!r}"
+            )
         if kind == "dense":
             view = payload
             view_name = str(view["name"])
@@ -852,18 +963,52 @@ def _mxfp8_begin_to_staging(
     staged_2d.view(out_features, k_blocks, _MXFP8_SCALE_VEC_SIZE).mul_(scale_rows_f32.unsqueeze(-1))
 
 
+def _apply_dora_dense_inplace(
+    base_target: torch.Tensor,
+    delta: torch.Tensor,
+    dora_scale_f32: torch.Tensor,
+    adapter_scale_f32: torch.Tensor,
+) -> None:
+    """Apply DoRA Eq. (4) in FP32 and interpolate by `adapter_scale_f32`.
+
+    Computes `W + s * (m * (W + delta) / ||W + delta||_row - W)` in place without
+    host-device synchronization. At `s == 0`, `base_target` is unchanged; at
+    `s == 1`, row norms match `dora_scale_f32` directly.
+    """
+    w_f32 = base_target.to(torch.float32)
+    # Reuse the freshly cast delta buffer when delta is not float32; add out-of-place
+    # when delta is already float32 so caller-owned deltas are not mutated.
+    if delta.dtype == torch.float32:
+        v_f32 = w_f32 + delta
+    else:
+        v_f32 = delta.to(torch.float32)
+        v_f32.add_(w_f32)
+    v_norm = torch.linalg.vector_norm(v_f32.flatten(1), dim=1).clamp_min_(1e-8)
+    scale_vec = (dora_scale_f32 / v_norm).reshape(
+        v_f32.shape[0], *([1] * (v_f32.ndim - 1))
+    )
+    v_f32.mul_(scale_vec)
+    v_f32.sub_(w_f32)
+    # Write through a kernel node rather than a same-dtype copy_(), which lowers to
+    # cudaMemcpyAsync and cannot target excluded external base-core VAs during graph capture.
+    w_f32.addcmul_(v_f32, adapter_scale_f32)
+    if base_target.dtype != torch.float32:
+        base_target.copy_(w_f32)
+
+
 def _mxfp8_accumulate_to_staging(
     staged_2d: torch.Tensor,
     delta: torch.Tensor,
     adapter_scale: torch.Tensor,
     in_features: int,
+    dora_scale_f32: torch.Tensor | None = None,
 ) -> None:
-    """Accumulate `adapter_scale * delta` in FP32 directly into `staged_2d[:, :in_features]`."""
-    padded_in = staged_2d.shape[1]
-    if in_features == padded_in:
-        staged_2d.addcmul_(delta, adapter_scale)
+    """Accumulate `adapter_scale * delta` (or DoRA Eq. (4)) in FP32 into `staged_2d[:, :in_features]`."""
+    target = staged_2d if in_features == staged_2d.shape[1] else staged_2d[:, :in_features]
+    if dora_scale_f32 is not None:
+        _apply_dora_dense_inplace(target, delta, dora_scale_f32, adapter_scale)
     else:
-        staged_2d[:, :in_features].addcmul_(delta, adapter_scale)
+        target.addcmul_(delta, adapter_scale)
 
 
 _MXFP8_COMMIT_DEFAULT_SEED = 0x5F3759DF
@@ -1230,23 +1375,35 @@ def export_adapter_core(
                 # Materialize adapter parameters into one contiguous persistent device allocation
                 # (avoiding hundreds of 2 MiB caching-allocator segments during VMM remaps), pre-baking
                 # static alpha / rank scaling in FP32 before casting to each target weight's dtype.
-                dense_ops: list[tuple[str, torch.Tensor, tuple[torch.Tensor, ...]]] = []
+                dense_ops: list[tuple[str, torch.Tensor, tuple[torch.Tensor, ...], torch.Tensor | None]] = []
                 staged_ops: list[
-                    tuple[str, str, tuple[torch.Tensor, torch.Tensor, int], tuple[torch.Tensor, ...]]
+                    tuple[
+                        str,
+                        str,
+                        tuple[torch.Tensor, torch.Tensor, int],
+                        tuple[torch.Tensor, ...],
+                        torch.Tensor | None,
+                    ]
                 ] = []
                 owned_tensors: list[torch.Tensor] = [adapter_scale]
 
                 for item in matched:
                     base_target_gpu = _view_tensor_at_va(item, cuda_dev)
                     patch = item.patch
-                    if isinstance(patch, LoraPatch):
+                    dora_scale_gpu: torch.Tensor | None = None
+                    if isinstance(patch, DiffPatch):
+                        delta_gpu = _persist_tensor(patch.delta, item.dtype)
+                        owned_tensors.append(delta_gpu)
+                        op_kind = "diff"
+                        params: tuple[torch.Tensor, ...] = (delta_gpu,)
+                    elif isinstance(patch, LoraPatch):
                         a_gpu = _persist_tensor(patch.lora_a, item.dtype)
                         b_scaled = _persist_tensor(
                             patch.lora_b.to(dtype=torch.float32) * patch.alpha_scale, item.dtype
                         )
                         owned_tensors.extend((a_gpu, b_scaled))
                         op_kind = "lora_2d" if a_gpu.ndim == 2 else "lora_4d"
-                        params: tuple[torch.Tensor, ...] = (a_gpu, b_scaled)
+                        params = (a_gpu, b_scaled)
                     else:
                         assert isinstance(patch, LokrPatch)
                         scale = patch.alpha_scale
@@ -1288,19 +1445,25 @@ def export_adapter_core(
                         op_kind = f"lokr_{len(w1_tensors)}_{w2_mode}"
                         params = w1_tensors + w2_tensors
 
+                    if patch.dora_scale is not None:
+                        dora_scale_gpu = _persist_tensor(patch.dora_scale, torch.float32)
+                        owned_tensors.append(dora_scale_gpu)
+
                     if item.mxfp8 is not None:
                         assert isinstance(base_target_gpu, tuple)
                         target_key = str(item.mxfp8.values_view["name"])
-                        staged_ops.append((target_key, op_kind, base_target_gpu, params))
+                        staged_ops.append((target_key, op_kind, base_target_gpu, params, dora_scale_gpu))
                     else:
                         assert isinstance(base_target_gpu, torch.Tensor)
-                        dense_ops.append((op_kind, base_target_gpu, params))
+                        dense_ops.append((op_kind, base_target_gpu, params, dora_scale_gpu))
 
                 def _compute_delta(
                     op_kind: str,
                     params: tuple[torch.Tensor, ...],
                     target_shape: tuple[int, ...] | None = None,
                 ) -> torch.Tensor:
+                    if op_kind == "diff":
+                        return params[0]
                     if op_kind == "lora_2d":
                         a_t, b_t = params
                         return torch.mm(b_t, a_t)
@@ -1324,13 +1487,16 @@ def export_adapter_core(
 
                 def _apply_dense() -> None:
                     scale_by_dtype: dict[torch.dtype, torch.Tensor] = {}
-                    for op_kind, base_target, params in dense_ops:
+                    for op_kind, base_target, params, dora_scale_t in dense_ops:
                         delta = _compute_delta(op_kind, params, base_target.shape)
-                        sc = scale_by_dtype.get(base_target.dtype)
-                        if sc is None:
-                            sc = adapter_scale.to(base_target.dtype)
-                            scale_by_dtype[base_target.dtype] = sc
-                        base_target.addcmul_(delta, sc)
+                        if dora_scale_t is not None:
+                            _apply_dora_dense_inplace(base_target, delta, dora_scale_t, adapter_scale)
+                        else:
+                            sc = scale_by_dtype.get(base_target.dtype)
+                            if sc is None:
+                                sc = adapter_scale.to(base_target.dtype)
+                                scale_by_dtype[base_target.dtype] = sc
+                            base_target.addcmul_(delta, sc)
                         del delta
 
                 # Allocate one dedicated zero-payload fixed-VA staging buffer when any target
@@ -1344,7 +1510,7 @@ def export_adapter_core(
                 if staged_ops:
                     max_staging_elems = max(
                         int(values_t.shape[0]) * int(values_t.shape[1])
-                        for _, _, (values_t, _, _), _ in staged_ops
+                        for _, _, (values_t, _, _), _, _ in staged_ops
                     )
                     adapter_staging, staging_zero_range, staging_pool = storage.isolated_zero_buffer(
                         (max_staging_elems,), torch.float32
@@ -1365,13 +1531,15 @@ def export_adapter_core(
                         with torch.cuda.use_mem_pool(storage.warmup_pool()):
                             if dense_ops:
                                 _apply_dense()
-                            for target_key, op_kind, (values_t, scale_phys_t, in_f), params in staged_ops:
+                            for target_key, op_kind, (values_t, scale_phys_t, in_f), params, dora_scale_t in staged_ops:
                                 assert adapter_staging is not None
                                 out_f, k_pad = values_t.shape
                                 staged_2d = adapter_staging[: out_f * k_pad].view(out_f, k_pad)
                                 _mxfp8_begin_to_staging(values_t, scale_phys_t, staged_2d)
                                 delta = _compute_delta(op_kind, params)
-                                _mxfp8_accumulate_to_staging(staged_2d, delta, adapter_scale, in_f)
+                                _mxfp8_accumulate_to_staging(
+                                    staged_2d, delta, adapter_scale, in_f, dora_scale_t
+                                )
                                 del delta
                                 _mxfp8_commit_from_staging(
                                     staged_2d,
@@ -1396,7 +1564,7 @@ def export_adapter_core(
                             inputs=("adapter_scale",),
                         )
 
-                    for idx, (target_key, op_kind, (values_t, scale_phys_t, in_f), params) in enumerate(
+                    for idx, (target_key, op_kind, (values_t, scale_phys_t, in_f), params, dora_scale_t) in enumerate(
                         staged_ops
                     ):
                         assert adapter_staging is not None
@@ -1420,7 +1588,9 @@ def export_adapter_core(
                         g_acc = torch.cuda.CUDAGraph(keep_graph=True)
                         with torch.cuda.graph(g_acc, pool=storage.graph_pool, stream=capture_stream):
                             delta = _compute_delta(op_kind, params)
-                            _mxfp8_accumulate_to_staging(staged_2d, delta, adapter_scale, in_f)
+                            _mxfp8_accumulate_to_staging(
+                                staged_2d, delta, adapter_scale, in_f, dora_scale_t
+                            )
                             del delta
                         g_acc.instantiate()
                         acc_name = f"patch_accumulate_{idx}"

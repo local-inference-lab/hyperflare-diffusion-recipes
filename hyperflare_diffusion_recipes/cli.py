@@ -18,11 +18,11 @@ def _export_adapter_handler(args) -> int:
 
 
 def register_export_adapter_command(add_command) -> None:
-    """Register the offline LoRA/LoKR `export-adapter` subcommand on `ignition-diffusion`."""
+    """Register the offline LoRA/LoKR/DoRA/diff `export-adapter` subcommand on `ignition-diffusion`."""
     exporting_adapter = add_command(
         "export-adapter",
         _export_adapter_handler,
-        "prepare and export a signed LoRA or LoKR weight-patching adapter core for a prepared base core",
+        "prepare and export a signed LoRA, LoKR, DoRA, or diff weight-patching adapter core for a prepared base core",
     )
     exporting_adapter.add_argument(
         "--base-core",
