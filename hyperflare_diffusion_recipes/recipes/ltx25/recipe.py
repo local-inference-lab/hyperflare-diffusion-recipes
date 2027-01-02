@@ -9,7 +9,7 @@ help, checkpoint resolution, and memory planning run offline without a CUDA runt
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
@@ -68,6 +68,9 @@ DISTILLED_SIGMA_VALUES: tuple[float, ...] = (
     0.421875,
 )
 FIXED_DISTILLED_STEPS = len(DISTILLED_SIGMA_VALUES)
+REFINEMENT_SIGMAS = (0.85, 0.725, 0.421875)
+# The optional spatial upsampler has 497,867,904 BF16 parameters in the pinned snapshot.
+UPSAMPLER_DEVICE_BYTES = 497_867_904 * 2
 
 # Native 32-aligned 24 fps video variants (`frames % 8 == 1`, aligned 1-to-1 with Wan2.2-TI2V-5B):
 # - 832x480x49 and 480x832x49 share 7 * 15 * 26 = 2,730 video tokens + 51 audio tokens (2,781 joint tokens).
@@ -218,19 +221,21 @@ _LTX25_BF16_DEVICE_BYTES = 69_850_000_000
 _LTX25_MXFP8_DEVICE_BYTES = 38_100_000_000
 _LTX25_NVFP4_DEVICE_BYTES = 22_800_000_000
 
-_DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
-    prompt_shape=(MAX_TEXT_SEQ_LEN, VIDEO_TEXT_DIM),
-    latent_shape=(_DEFAULT_MAX_VIDEO_TOKENS, VIDEO_PACKED_DIM),
-    prompt_dtype="bfloat16",
-    latent_dtype="float32",
-    extra_regions=(
-        ("audio_prompt_embeds", (MAX_TEXT_SEQ_LEN, AUDIO_TEXT_DIM), "bfloat16"),
-        ("prompt_attention_mask", (MAX_TEXT_SEQ_LEN,), "int32"),
-        ("audio_latents", (_DEFAULT_MAX_AUDIO_TOKENS, AUDIO_PACKED_DIM), "float32"),
-        ("ref_first_frame", (_DEFAULT_MAX_SPATIAL_PATCHES, VIDEO_PACKED_DIM), "bfloat16"),
-        ("has_ref_image", (1,), "int32"),
-    ),
-)
+
+def _state_row_bytes(video_tokens: int, audio_tokens: int, reference_tokens: int) -> int:
+    return estimate_diffusion_state_row_bytes(
+        prompt_shape=(MAX_TEXT_SEQ_LEN, VIDEO_TEXT_DIM),
+        latent_shape=(video_tokens, VIDEO_PACKED_DIM),
+        prompt_dtype="bfloat16",
+        latent_dtype="float32",
+        extra_regions=(
+            ("audio_prompt_embeds", (MAX_TEXT_SEQ_LEN, AUDIO_TEXT_DIM), "bfloat16"),
+            ("prompt_attention_mask", (MAX_TEXT_SEQ_LEN,), "int32"),
+            ("audio_latents", (audio_tokens, AUDIO_PACKED_DIM), "float32"),
+            ("ref_first_frame", (reference_tokens, VIDEO_PACKED_DIM), "bfloat16"),
+            ("has_ref_image", (1,), "int32"),
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -272,6 +277,15 @@ class LTX25Parameters(RecipeParameters):
         help="Gemma4, connector, and DiT linear weight format: bf16 (96 GB GPUs), mxfp8, or nvfp4 (32 GB RTX 5090)",
         status_label=lambda v: f"quantization {v}",
     )
+    two_stage: bool = param(
+        False,
+        flag="--two-stage",
+        group="diffusion options",
+        manifest_key="two_stage",
+        dict_key="two_stage",
+        scope=ParameterScope.COMBINE,
+        help="denoise at half width and height, upscale latents and refine for three steps during decode (MXFP8)",
+    )
     vae_tiling: bool = param(
         False,
         flag="--vae-tiling",
@@ -297,8 +311,27 @@ class LTX25Parameters(RecipeParameters):
         if self.quantization != "bf16" and ckpt is not None:
             quantized = ckpt.online_quantized_device_bytes.get(self.quantization)
             if quantized is not None:
-                return quantized
-        return weights_bytes
+                weights_bytes = quantized
+        return weights_bytes + (UPSAMPLER_DEVICE_BYTES if self.two_stage else 0)
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        costs = super().adjust_rank_costs(costs, context)
+        if not self.two_stage:
+            return costs
+        variants = self.video_variants.parsed()
+        # Only the coarse video latents cross graph boundaries. Both reference encodings survive VISION.
+        video = max(map(video_variant_video_tokens, variants)) // 4
+        audio = max(map(video_variant_audio_tokens, variants))
+        refs = max(map(video_variant_spatial_patches, variants)) * 5 // 4
+        canvases = len({(v.width, v.height) for v in variants})
+        # Tiled 1280x704 with 49 and 121 frames uses a 9.02 GiB capture pool on GB10.
+        outputs = sum(v.width * v.height * v.frames * 3 // 2 + video_variant_audio_samples(v) * 8 for v in variants)
+        return replace(
+            costs,
+            state_row_bytes=_state_row_bytes(video, audio, refs),
+            graph_bytes=max(costs.graph_bytes, (10 << 30) + outputs),
+            vision_slot_bytes=costs.vision_slot_bytes + canvases * refs * VIDEO_PACKED_DIM * 2,
+        )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -314,8 +347,15 @@ class LTX25Parameters(RecipeParameters):
             raise UsageError(
                 f"ltx-2.5 requires prompt_encoder={PROMPT_ENCODER_JINJA!r}, got {self.prompt_encoder!r}"
             )
+        if self.two_stage and self.quantization != "mxfp8":
+            raise UsageError("--two-stage requires --quantization mxfp8")
         profile_geoms: dict[int, tuple[int, int]] = {}
         for variant in self.video_variants.parsed():
+            if self.two_stage:
+                if variant.width % (2 * SPATIAL_PATCH_STRIDE) or variant.height % (2 * SPATIAL_PATCH_STRIDE):
+                    raise UsageError(f"--two-stage requires both dimensions divisible by 64, got {variant.label}")
+                if variant.width * variant.height > 1280 * 704 or variant.frames > 121:
+                    raise UsageError("--two-stage preparation is budgeted for at most 1280 × 704 pixels and 121 frames")
             geom = (video_variant_video_tokens(variant), video_variant_audio_tokens(variant))
             profile = geom[0] + geom[1]
             existing = profile_geoms.get(profile)
@@ -402,7 +442,9 @@ RECIPE = Recipe(
     ranks=MappingProxyType(
         {
             1: RankCosts(
-                state_row_bytes=_DEFAULT_STATE_ROW_BYTES,
+                state_row_bytes=_state_row_bytes(
+                    _DEFAULT_MAX_VIDEO_TOKENS, _DEFAULT_MAX_AUDIO_TOKENS, _DEFAULT_MAX_SPATIAL_PATCHES
+                ),
                 page_bytes=0,
                 graph_bytes=5 << 30,
                 vision_bytes=24 << 20,

@@ -5,3 +5,8 @@
     single-rank modules in `hyperflare_diffusion_recipes/recipes/minimax_h3_image/`).
     Close when multi-rank TP export and native `flare run` serving pass end to
     end on Blackwell hardware.
+
+[ ] Qualify LTX-2.5 two-stage MXFP8 framing and cancellation latency across
+    the supported GPU targets. Compare matched text and image inputs, time
+    progress from the last scheduled iteration to completed output, and
+    measure how soon another request can run after cancellation during decode.
