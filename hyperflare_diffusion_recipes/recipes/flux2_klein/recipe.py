@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""FLUX.2-klein-4B single-GPU unified text-to-image and image-editing recipe declaration.
+"""FLUX.2-klein (4B/9B) single-GPU unified text-to-image and image-editing recipe declaration.
 
 Imports no GPU, PyTorch, or Diffusers modules so CLI help, resolution, and
 memory planning run offline without a CUDA runtime.
@@ -38,11 +38,13 @@ SEQ_MULTI_OF = 32
 LATENT_CHANNELS = 32
 PACKED_LATENT_DIM = PATCH_SIZE * PATCH_SIZE * LATENT_CHANNELS  # 128.
 TEXT_HIDDEN_SIZE = 2560
+TEXT_HIDDEN_SIZE_9B = 4096
 TEXT_OUT_LAYERS: tuple[int, ...] = (9, 18, 27)
 TEXT_EMBED_DIM = len(TEXT_OUT_LAYERS) * TEXT_HIDDEN_SIZE  # 7680.
+TEXT_EMBED_DIM_9B = len(TEXT_OUT_LAYERS) * TEXT_HIDDEN_SIZE_9B  # 12288.
 DEFAULT_MAX_TEXT_TOKENS = 512
 MAX_TEXT_TOKENS = 512
-DEFAULT_PAD_TOKEN_ID = 151643  # Qwen3 `<|endoftext|>` pad token in FLUX.2-klein-4B.
+DEFAULT_PAD_TOKEN_ID = 151643  # Qwen3 `<|endoftext|>` pad token in FLUX.2-klein (4B/9B).
 
 # Vision graph geometry for Helios's native `qwen` image processor (`16x16` patches,
 # `2x2` spatial merge, symmetric `[-1, 1]` normalization matching AutoencoderKLFlux2).
@@ -125,6 +127,17 @@ _FLUX2_KLEIN_4B_DEVICE_BYTES = _FLUX2_KLEIN_4B_T2I_DEVICE_BYTES + _FLUX2_KLEIN_4
 _FLUX2_KLEIN_4B_GRAPH_OVERHEAD_BYTES = 4352 << 20
 _FLUX2_KLEIN_4B_EDIT_GRAPH_OVERHEAD_BYTES = 320 << 20
 _FLUX2_KLEIN_4B_PER_RESOLUTION_GRAPH_BYTES = 64 << 20
+# Exact safetensors bytes in black-forest-labs/FLUX.2-klein-9B
+# (revision 1498bcb8aaebb230bae82c34b02ecc4087beebac, diffusers layout):
+# text_encoder (16,381,470,720) + transformer (18,157,162,496) + vae (168,120,878).
+_FLUX2_KLEIN_9B_STORED_BYTES = 34_706_828_582
+# Exact BF16 resident tensor bytes after dropping Qwen3-8B layers 27..35, norm, and lm_head:
+# text_encoder (11,663,767,040) + transformer (18,157,162,496) + vae_decoder/bn (99,241,038).
+_FLUX2_KLEIN_9B_T2I_DEVICE_BYTES = 29_920_170_574
+_FLUX2_KLEIN_9B_DEVICE_BYTES = 29_989_022_286
+_FLUX2_KLEIN_9B_GRAPH_OVERHEAD_BYTES = 7168 << 20
+_FLUX2_KLEIN_9B_EDIT_GRAPH_OVERHEAD_BYTES = 512 << 20
+_FLUX2_KLEIN_9B_PER_RESOLUTION_GRAPH_BYTES = 96 << 20
 _FLUX2_KLEIN_4B_VISION_BYTES = 16 << 20
 _FLUX2_KLEIN_4B_VISION_SLOT_BYTES = 1 << 20
 
@@ -144,6 +157,7 @@ def _estimate_bf16_graph_bytes(
     resolutions: tuple[tuple[int, int], ...],
     max_text_tokens: int,
     enable_edits: bool,
+    is_9b: bool = False,
 ) -> int:
     """Calibrated CUDA graph pool and workspace byte estimate for native BF16 execution."""
     max_patches = _max_latent_patches(resolutions)
@@ -153,13 +167,18 @@ def _estimate_bf16_graph_bytes(
     ref_tokens = MAX_REF_LATENT_TOKENS if enable_edits else 0
     denoise_peak_bytes = (max_patches + ref_tokens + max_text_tokens) * 192 * 1024
     rgb_outputs_bytes = sum(w * h * 3 for w, h in resolutions)
-    per_resolution_bytes = len(resolutions) * _FLUX2_KLEIN_4B_PER_RESOLUTION_GRAPH_BYTES
-    edit_overhead_bytes = _FLUX2_KLEIN_4B_EDIT_GRAPH_OVERHEAD_BYTES if enable_edits else 0
+    per_res_const = (
+        _FLUX2_KLEIN_9B_PER_RESOLUTION_GRAPH_BYTES if is_9b else _FLUX2_KLEIN_4B_PER_RESOLUTION_GRAPH_BYTES
+    )
+    overhead_const = _FLUX2_KLEIN_9B_GRAPH_OVERHEAD_BYTES if is_9b else _FLUX2_KLEIN_4B_GRAPH_OVERHEAD_BYTES
+    edit_const = _FLUX2_KLEIN_9B_EDIT_GRAPH_OVERHEAD_BYTES if is_9b else _FLUX2_KLEIN_4B_EDIT_GRAPH_OVERHEAD_BYTES
+    per_resolution_bytes = len(resolutions) * per_res_const
+    edit_overhead_bytes = edit_const if enable_edits else 0
     return align_up(
         max(vae_decode_peak_bytes, vae_encode_peak_bytes, denoise_peak_bytes)
         + rgb_outputs_bytes
         + per_resolution_bytes
-        + _FLUX2_KLEIN_4B_GRAPH_OVERHEAD_BYTES
+        + overhead_const
         + edit_overhead_bytes,
         1 << 20,
     )
@@ -170,11 +189,13 @@ def _rank_costs_for(
     resolutions: tuple[tuple[int, int], ...],
     max_text_tokens: int,
     enable_edits: bool,
+    text_embed_dim: int = TEXT_EMBED_DIM,
+    is_9b: bool = False,
 ) -> RankCosts:
     """Build unfolded single-rank state, vision, and calibrated graph costs."""
     max_patches = _max_latent_patches(resolutions)
     state_row_bytes = estimate_diffusion_state_row_bytes(
-        prompt_shape=(max_text_tokens, TEXT_EMBED_DIM),
+        prompt_shape=(max_text_tokens, text_embed_dim),
         latent_shape=(max_patches, PACKED_LATENT_DIM),
         prompt_dtype="bfloat16",
         latent_dtype="float32",
@@ -187,6 +208,7 @@ def _rank_costs_for(
             resolutions=resolutions,
             max_text_tokens=max_text_tokens,
             enable_edits=enable_edits,
+            is_9b=is_9b,
         ),
         vision_bytes=_FLUX2_KLEIN_4B_VISION_BYTES if enable_edits else 0,
         vision_slot_bytes=_FLUX2_KLEIN_4B_VISION_SLOT_BYTES if enable_edits else 0,
@@ -195,7 +217,7 @@ def _rank_costs_for(
 
 @dataclass(frozen=True)
 class Flux2KleinParameters(RecipeParameters):
-    """Preparation parameters for single-GPU BF16 FLUX.2-klein-4B unified T2I and image editing."""
+    """Preparation parameters for single-GPU BF16 FLUX.2-klein (4B/9B) unified T2I and image editing."""
 
     resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
         catalog=DEFAULT_RESOLUTIONS,
@@ -215,7 +237,7 @@ class Flux2KleinParameters(RecipeParameters):
         dict_key="diffusion_steps",
         scope=ParameterScope.COMBINE,
         repro_always=True,
-        help="fixed number of rectified-flow Euler denoising steps (default: 4 for distilled FLUX.2-klein-4B)",
+        help="fixed number of rectified-flow Euler denoising steps (default: 4 for distilled FLUX.2-klein)",
         status_label=lambda v: f"steps {v}",
     )
     max_text_tokens: int = param(
@@ -270,11 +292,14 @@ class Flux2KleinParameters(RecipeParameters):
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         """Adjust per-slot state row bytes, vision storage, and calibrated graph pool bytes."""
         del costs
+        is_9b = context.checkpoint is not None and "9b" in context.checkpoint.alias.lower()
         dims = tuple((res.width, res.height) for res in self.resolutions.parsed())
         unfolded = _rank_costs_for(
             resolutions=dims,
             max_text_tokens=self.max_text_tokens,
             enable_edits=self.enable_edits,
+            text_embed_dim=TEXT_EMBED_DIM_9B if is_9b else TEXT_EMBED_DIM,
+            is_9b=is_9b,
         )
         return super().adjust_rank_costs(unfolded, replace(context, root=self))
 
@@ -290,11 +315,11 @@ def prepare(
     core_storage=None,
     ranks=None,
 ):
-    """Prepare captured VISION (when edits enabled), ENCODE, DENOISE, and DECODE graphs for FLUX.2-klein-4B."""
+    """Prepare captured VISION (when edits enabled), ENCODE, DENOISE, and DECODE graphs for FLUX.2-klein (4B/9B)."""
     from .bootstrap import PreparationConfig, prepare as prepare_model
 
     if plan.world_size != 1 or ranks is not None:
-        raise ValueError("FLUX.2-klein-4B preparation supports one local GPU")
+        raise ValueError("FLUX.2-klein preparation supports one local GPU")
     kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs
     )
@@ -335,6 +360,15 @@ RECIPE = Recipe(
             architecture="Flux2KleinPipeline",
             stored_bytes=_FLUX2_KLEIN_4B_STORED_BYTES,
             device_bytes=_FLUX2_KLEIN_4B_DEVICE_BYTES,
+        ),
+        Checkpoint(
+            alias="flux2-klein-9b",
+            repository="black-forest-labs/FLUX.2-klein-9B",
+            revision="1498bcb8aaebb230bae82c34b02ecc4087beebac",
+            architecture="Flux2KleinPipeline",
+            stored_bytes=_FLUX2_KLEIN_9B_STORED_BYTES,
+            device_bytes=_FLUX2_KLEIN_9B_DEVICE_BYTES,
+            served_model_name="FLUX.2-klein-9B",
         ),
     ),
     context=MAX_INPUT_TOKENS,

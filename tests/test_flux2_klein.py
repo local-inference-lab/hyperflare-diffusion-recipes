@@ -689,6 +689,76 @@ def test_flux2_klein_bf16_planner_budgets():
     assert fitted_small.graph_bytes < fitted_t2i.graph_bytes < fitted_edit.graph_bytes < fitted_large.graph_bytes
 
 
+def test_flux2_klein_9b_bf16_planner_budgets():
+    resolved_4b = resolve("flux2-klein-4b")
+    resolved_9b = resolve("flux2-klein-9b")
+    assert resolved_9b.checkpoint.repository == "black-forest-labs/FLUX.2-klein-9B"
+    assert resolved_9b.checkpoint.revision == "1498bcb8aaebb230bae82c34b02ecc4087beebac"
+    assert resolved_9b.checkpoint.served_model_name == "FLUX.2-klein-9B"
+    assert resolved_9b.recipe.name == resolved_4b.recipe.name == "flux2_klein"
+
+    base_params = resolved_9b.recipe.parameters
+    ctx_4b = ParameterContext(recipe=resolved_4b.recipe, checkpoint=resolved_4b.checkpoint)
+    ctx_9b = ParameterContext(recipe=resolved_9b.recipe, checkpoint=resolved_9b.checkpoint)
+    t2i_params = replace(
+        base_params,
+        vision=VisionParameters(separable_encoder=True, language_model_only=True),
+        prefill_chunk=512,
+    )
+
+    costs_4b = base_params.adjust_rank_costs(resolved_4b.recipe.ranks[1], ctx_4b)
+    costs_9b = base_params.adjust_rank_costs(resolved_9b.recipe.ranks[1], ctx_9b)
+    expected_9b_unfolded = flux2_recipe._rank_costs_for(
+        resolutions=ALL_11_DEFAULT_RESOLUTIONS,
+        max_text_tokens=base_params.max_text_tokens,
+        enable_edits=True,
+        text_embed_dim=flux2_recipe.TEXT_EMBED_DIM_9B,
+        is_9b=True,
+    )
+    assert costs_9b == expected_9b_unfolded.with_image_slots(image_capacity(base_params.max_concurrency))
+    assert costs_9b.state_row_bytes > costs_4b.state_row_bytes
+    assert costs_9b.graph_bytes > costs_4b.graph_bytes
+
+    t2i_weights = t2i_params.adjust_weights_bytes(resolved_9b.checkpoint.device_bytes, ctx_9b)
+    assert t2i_weights == resolved_9b.checkpoint.device_bytes - _FLUX2_KLEIN_4B_VAE_ENCODER_BF16_BYTES
+    assert t2i_weights == flux2_recipe._FLUX2_KLEIN_9B_T2I_DEVICE_BYTES
+
+    gpu_32gb = Gpu(
+        index=0, name="RTX 5090 32GB", uuid="GPU-32", total_bytes=32 << 30, free_bytes=31 << 30, capability=(12, 0)
+    )
+    gpu_48gb = Gpu(
+        index=0, name="RTX 48GB", uuid="GPU-48", total_bytes=48 << 30, free_bytes=46 << 30, capability=(12, 0)
+    )
+    gpu_96gb = Gpu(
+        index=0, name="RTX PRO 6000 96GB", uuid="GPU-96", total_bytes=96 << 30, free_bytes=94 << 30, capability=(12, 0)
+    )
+    gpu_128gb = Gpu(
+        index=0,
+        name="GB10",
+        uuid="GPU-GB10",
+        total_bytes=128 << 30,
+        free_bytes=120 << 30,
+        capability=(12, 1),
+        integrated=True,
+    )
+    assert not fit(resolved_9b.recipe, resolved_9b.checkpoint, (gpu_32gb,)).fits
+    for gpu in (gpu_48gb, gpu_96gb, gpu_128gb):
+        fitted = fit(resolved_9b.recipe, resolved_9b.checkpoint, (gpu,))
+        assert fitted.fits
+        assert fitted.context == 1152
+        assert fitted.image_concurrency == 4
+        assert fitted.max_images == 1
+        assert fitted.weights_bytes == resolved_9b.checkpoint.device_bytes
+        assert fitted.graph_bytes == costs_9b.graph_bytes
+
+    planned_t2i = plan(resolved_9b.recipe, resolved_9b.checkpoint, (gpu_48gb,), selected=(0,), parameters=t2i_params)
+    assert planned_t2i.fits
+    assert planned_t2i.context == 512
+    assert planned_t2i.image_concurrency == 0
+    assert planned_t2i.max_images == 0
+    assert planned_t2i.weights_bytes == flux2_recipe._FLUX2_KLEIN_9B_T2I_DEVICE_BYTES
+
+
 def test_flux2_klein_bf16_timestep_no_double_rounding():
     """Verify `predict_velocity` feeds exact `[1000.0, 960.0, 884.0, 716.0]` BF16 timesteps at 512x512."""
     _, dit_bf16, _ = _build_tiny_flux2_modules(seed=27, dtype=torch.bfloat16)
