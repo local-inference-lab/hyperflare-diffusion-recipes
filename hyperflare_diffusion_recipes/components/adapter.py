@@ -1078,9 +1078,11 @@ def resolve_recipe_key_normalizer(
 ) -> Callable[[str], str] | None:
     """Resolve a diffusion-recipe adapter key normalizer matching the base core metadata."""
     from hyperflare_diffusion_recipes.recipes import recipes
+    from hyperflare_diffusion_recipes.recipes.anima.recipe import normalize_anima_adapter_key
     from hyperflare_diffusion_recipes.recipes.krea2.recipe import normalize_krea2_adapter_key
 
     normalizers: Mapping[str, Callable[[str], str]] = {
+        "anima": normalize_anima_adapter_key,
         "krea2": normalize_krea2_adapter_key,
     }
     recipe_name = str(preparation.get("recipe", "")) if isinstance(preparation, Mapping) else ""
