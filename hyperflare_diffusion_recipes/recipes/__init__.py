@@ -17,6 +17,7 @@ def recipes() -> tuple[Recipe, ...]:
     from .acestep_v15.recipe import RECIPE as acestep_v15
     from .cosmos3_super.recipe import RECIPE as cosmos3_super
     from .cosmos3_t2i.recipe import RECIPE as cosmos3_t2i
+    from .ideogram46.recipe import RECIPE as ideogram46
     from .krea2.recipe import RECIPE as krea2
     from .ltx25.recipe import RECIPE as ltx25
     from .minimax_h3.recipe import RECIPE as minimax_h3
@@ -30,6 +31,7 @@ def recipes() -> tuple[Recipe, ...]:
         acestep_v15,
         cosmos3_super,
         cosmos3_t2i,
+        ideogram46,
         krea2,
         ltx25,
         minimax_h3,
