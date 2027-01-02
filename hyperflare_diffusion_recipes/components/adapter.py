@@ -210,6 +210,8 @@ def _split_adapter_tensor_key(raw_key: str) -> tuple[str, str]:
     patterns: tuple[tuple[str, str], ...] = (
         (r"\.lora_A(?:\.[^.]+)?\.weight$", "lora_a"),
         (r"\.lora_B(?:\.[^.]+)?\.weight$", "lora_b"),
+        (r"\.lora_A$", "lora_a"),
+        (r"\.lora_B$", "lora_b"),
         (r"\.lora_down(?:\.[^.]+)?\.weight$", "lora_a"),
         (r"\.lora_up(?:\.[^.]+)?\.weight$", "lora_b"),
         (r"\.lokr_w1$", "lokr_w1"),

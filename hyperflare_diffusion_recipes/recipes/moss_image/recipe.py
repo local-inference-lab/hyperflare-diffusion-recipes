@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""MOSS-Image single-GPU text-to-image recipe declaration.
+"""MOSS-Image single-GPU unified text-to-image and image-editing recipe declaration.
 
 Imports no GPU, PyTorch, Diffusers, or Transformers modules so CLI help,
 resolution, and memory planning run offline without a CUDA runtime.
@@ -19,6 +19,7 @@ from ignition.parameters import (
     ParameterContext,
     ParameterScope,
     RecipeParameters,
+    VisionParameters,
     param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
@@ -64,12 +65,60 @@ NUM_DIT_LAYERS = 42
 DEFAULT_PAD_TOKEN_ID = 248044
 DEFAULT_EOS_TOKEN_ID = 248046
 
+# Vision graph geometry for Helios's native `qwen` image processor (`16x16` patches,
+# `2x2` spatial merge, symmetric `[-1, 1]` normalization matching AutoencoderKLFlux2).
+# Official `Moss-Image-Edit` LoRA uses `ref-prefix-only-t0__target-text-original-moss-v1`
+# (`vision=False` in the Qwen3.5 text encoder; image tokens are stripped before encoding).
+VISION_PATCH_CAPACITIES: tuple[int, ...] = (1024, 2304)
+VISION_FEATURES_PER_REQUEST = 576  # 2304 // 4.
+VISION_PATCHES_PER_FEATURE = 4
+VISION_MAX_IMAGES = 1
+VISION_MIN_PIXELS = 65536
+VISION_MAX_PIXELS = 768 * 768  # 589,824 px.
+VISION_PIXEL_WIDTH = 1536  # 3 * 2 * 16 * 16.
+QWEN35_VISION_START_TOKEN_ID = 248053
+QWEN35_VISION_END_TOKEN_ID = 248054
+QWEN35_IMAGE_TOKEN_ID = 248056
+QWEN35_VIDEO_TOKEN_ID = 248057
+
+# Input token budget received from Helios when `/v1/images/edits` is enabled:
+# 576 `<|image_pad|>` tokens + 64 Helios admission headroom + 512 prompt tokens = 1,152.
+MAX_INPUT_TOKENS = MAX_TEXT_TOKENS + VISION_FEATURES_PER_REQUEST + 64  # 1,152.
+
+# Aspect-matched AutoencoderKLFlux2 reference canvases (multiples of 16 px, <= 2,304
+# packed 2x2 latent tokens) and compact <= 1,024-token set for `vision_p1024`.
+VAE_REFERENCE_CANVASES_SMALL: tuple[tuple[int, int], ...] = (
+    (512, 512),  # 1.000 -> 32x32 = 1024 packed ref tokens.
+    (640, 384),  # 1.667 -> 40x24 = 960 packed ref tokens.
+    (384, 640),  # 0.600 -> 24x40 = 960 packed ref tokens.
+)
+VAE_REFERENCE_CANVASES: tuple[tuple[int, int], ...] = (
+    (768, 768),  # 1.000 -> 48x48 = 2304 packed ref tokens.
+    (1024, 576),  # 1.778 -> 64x36 = 2304 packed ref tokens.
+    (576, 1024),  # 0.562 -> 36x64 = 2304 packed ref tokens.
+)
+MAX_REF_LATENT_TOKENS = 2304
+
 # Inline Jinja template matching `tokenizer.apply_chat_template([{"role": "user", "content": prompt}],
-# tokenize=False, add_generation_prompt=True, enable_thinking=True)` for Qwen3.5 in MOSS-Image.
+# tokenize=False, add_generation_prompt=True, enable_thinking=True)` for plain-text T2I turns,
+# and emitting `<|image_pad|>` placeholders for `/v1/images/edits` image items (which
+# `MOSSQwen35TextEncoder.compact_input_ids` strips on device before Qwen3.5 encoding).
 MOSS_IMAGE_CHAT_TEMPLATE = (
     "{%- for message in messages -%}"
     "{%- if message.role == 'user' -%}"
-    "{{- '<|im_start|>user\\n' + message.content + '<|im_end|>\\n' -}}"
+    "{{- '<|im_start|>user\\n' -}}"
+    "{%- if message.content is string -%}"
+    "{{- message.content -}}"
+    "{%- else -%}"
+    "{%- for item in message.content -%}"
+    "{%- if item.type == 'image_url' or item.type == 'image' or 'image' in item or 'image_url' in item -%}"
+    "{{- '<|image_pad|>' -}}"
+    "{%- elif 'text' in item -%}"
+    "{{- item.text -}}"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- endif -%}"
+    "{{- '<|im_end|>\\n' -}}"
     "{%- endif -%}"
     "{%- endfor -%}"
     "{%- if add_generation_prompt -%}"
@@ -80,11 +129,25 @@ MOSS_IMAGE_CHAT_TEMPLATE = (
 # Exact safetensors bytes in OpenMOSS-Team/MOSS-Image-SFT and OpenMOSS-Team/MOSS-Image-Base:
 # text_encoder (16,785,478,992) + transformer (10,164,664,216) + vae (249,521,372).
 _MOSS_IMAGE_STORED_BYTES = 27_199_664_580
-# Resident device weights after dropping Qwen3.5 vision tower and AutoencoderKLFlux2 encoder/quant_conv
-# while keeping the small decoder in FP32 and text tower + DiT in BF16.
-_MOSS_IMAGE_DEVICE_BYTES = 26_177_084_248
+# Resident device weights for T2I-only (dropping Qwen3.5 vision tower and AutoencoderKLFlux2
+# encoder/quant_conv while keeping the small decoder in FP32 and text tower + DiT in BF16).
+_MOSS_IMAGE_T2I_DEVICE_BYTES = 26_177_084_248
+# FP32 AutoencoderKLFlux2 `encoder` + `quant_conv` weights retained when `/v1/images/edits` is enabled.
+_MOSS_IMAGE_VAE_ENCODER_FP32_BYTES = 137_703_424
+_MOSS_IMAGE_DEVICE_BYTES = (
+    _MOSS_IMAGE_T2I_DEVICE_BYTES + _MOSS_IMAGE_VAE_ENCODER_FP32_BYTES
+)
 _MOSS_IMAGE_GRAPH_OVERHEAD_BYTES = 4096 << 20
+_MOSS_IMAGE_EDIT_GRAPH_OVERHEAD_BYTES = 512 << 20
 _MOSS_IMAGE_PER_RESOLUTION_GRAPH_BYTES = 64 << 20
+_MOSS_IMAGE_VISION_BYTES = 16 << 20
+_MOSS_IMAGE_VISION_SLOT_BYTES = 1 << 20
+
+_EDIT_EXTRA_REGIONS: tuple[tuple[str, tuple[int, ...], str], ...] = (
+    ("ref_latents", (MAX_REF_LATENT_TOKENS, PACKED_LATENT_DIM), "bfloat16"),
+    ("ref_grid", (2,), "int32"),
+    ("has_ref_image", (1,), "int32"),
+)
 
 _KOHYA_LAYER_PROJ_RE = re.compile(
     r"^layers_(\d+)_proj_(qkv|q|k|v|o|ffn_up_gate|ffn_down)$"
@@ -109,6 +172,12 @@ def moss_image_text_buckets(max_text_tokens: int) -> tuple[int, ...]:
     if cap > 128:
         return (128, cap)
     return (cap,)
+
+
+def moss_image_edit_text_buckets(max_text_tokens: int) -> tuple[int, ...]:
+    """Return sorted encode-input token buckets including the multimodal edit bucket."""
+    edit_bucket = int(max_text_tokens) + VISION_FEATURES_PER_REQUEST + 64
+    return tuple(sorted({*moss_image_text_buckets(max_text_tokens), edit_bucket}))
 
 
 def parse_uncond_skip_layers(
@@ -193,18 +262,23 @@ def _estimate_graph_bytes(
     *,
     resolutions: tuple[tuple[int, int], ...],
     max_text_tokens: int,
+    enable_edits: bool = True,
 ) -> int:
     max_patches = _max_latent_patches(resolutions)
     max_pixels = max(w * h for w, h in resolutions)
     vae_decode_peak_bytes = max_pixels * 128 * 4 * 2
-    denoise_peak_bytes = (max_patches + max_text_tokens) * 192 * 1024
+    vae_encode_peak_bytes = (VISION_MAX_PIXELS * 128 * 4 * 2) if enable_edits else 0
+    ref_tokens = MAX_REF_LATENT_TOKENS if enable_edits else 0
+    denoise_peak_bytes = (max_patches + ref_tokens + max_text_tokens) * 192 * 1024
     rgb_outputs_bytes = sum(w * h * 3 for w, h in resolutions)
     per_resolution_bytes = len(resolutions) * _MOSS_IMAGE_PER_RESOLUTION_GRAPH_BYTES
+    edit_overhead_bytes = _MOSS_IMAGE_EDIT_GRAPH_OVERHEAD_BYTES if enable_edits else 0
     return align_up(
-        max(vae_decode_peak_bytes, denoise_peak_bytes)
+        max(vae_decode_peak_bytes, vae_encode_peak_bytes, denoise_peak_bytes)
         + rgb_outputs_bytes
         + per_resolution_bytes
-        + _MOSS_IMAGE_GRAPH_OVERHEAD_BYTES,
+        + _MOSS_IMAGE_GRAPH_OVERHEAD_BYTES
+        + edit_overhead_bytes,
         1 << 20,
     )
 
@@ -213,6 +287,7 @@ def _rank_costs_for(
     *,
     resolutions: tuple[tuple[int, int], ...],
     max_text_tokens: int,
+    enable_edits: bool = True,
 ) -> RankCosts:
     max_patches = _max_latent_patches(resolutions)
     state_row_bytes = estimate_diffusion_state_row_bytes(
@@ -220,6 +295,7 @@ def _rank_costs_for(
         latent_shape=(max_patches, PACKED_LATENT_DIM),
         prompt_dtype="bfloat16",
         latent_dtype="float32",
+        extra_regions=_EDIT_EXTRA_REGIONS if enable_edits else (),
     )
     return RankCosts(
         state_row_bytes=state_row_bytes,
@@ -227,13 +303,16 @@ def _rank_costs_for(
         graph_bytes=_estimate_graph_bytes(
             resolutions=resolutions,
             max_text_tokens=max_text_tokens,
+            enable_edits=enable_edits,
         ),
+        vision_bytes=_MOSS_IMAGE_VISION_BYTES if enable_edits else 0,
+        vision_slot_bytes=_MOSS_IMAGE_VISION_SLOT_BYTES if enable_edits else 0,
     )
 
 
 @dataclass(frozen=True)
 class MOSSImageParameters(RecipeParameters):
-    """Preparation parameters for single-GPU MOSS-Image text-to-image serving."""
+    """Preparation parameters for single-GPU unified MOSS-Image serving."""
 
     resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
         catalog=DEFAULT_RESOLUTIONS,
@@ -297,6 +376,7 @@ class MOSSImageParameters(RecipeParameters):
         help="comma-separated 0-based DiT block indices skipped on the uncond CFG branch (default: 22; empty disables)",
         status_label=lambda v: f"skip layers {v or 'none'}",
     )
+    vision: VisionParameters = VisionParameters(separable_encoder=True)
     prompt_encoder: str = param(
         PROMPT_ENCODER_JINJA,
         cli=False,
@@ -304,6 +384,11 @@ class MOSSImageParameters(RecipeParameters):
         dict_key="prompt_encoder",
         scope=ParameterScope.COMBINE,
     )
+
+    @property
+    def enable_edits(self) -> bool:
+        """Return True when `/v1/images/edits` vision graphs are enabled."""
+        return not self.vision.language_model_only
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -327,7 +412,20 @@ class MOSSImageParameters(RecipeParameters):
 
     def adjust_context(self, context_tokens: int, context: ParameterContext) -> int:
         del context_tokens, context
-        return self.max_text_tokens
+        return (
+            self.max_text_tokens + VISION_FEATURES_PER_REQUEST + 64
+            if self.enable_edits
+            else self.max_text_tokens
+        )
+
+    def adjust_weights_bytes(
+        self, weights_bytes: int, context: ParameterContext
+    ) -> int:
+        """Subtract omitted `AutoencoderKLFlux2` encoder weights when `--language-model-only` is set."""
+        del context
+        if not self.enable_edits:
+            return max(0, weights_bytes - _MOSS_IMAGE_VAE_ENCODER_FP32_BYTES)
+        return weights_bytes
 
     def adjust_rank_costs(
         self, costs: RankCosts, context: ParameterContext
@@ -335,7 +433,9 @@ class MOSSImageParameters(RecipeParameters):
         del costs
         dims = tuple((res.width, res.height) for res in self.resolutions.parsed())
         unfolded = _rank_costs_for(
-            resolutions=dims, max_text_tokens=self.max_text_tokens
+            resolutions=dims,
+            max_text_tokens=self.max_text_tokens,
+            enable_edits=self.enable_edits,
         )
         return super().adjust_rank_costs(unfolded, replace(context, root=self))
 
@@ -386,7 +486,8 @@ def usage(prepared):
 _DEFAULT_PARAMETERS = MOSSImageParameters(
     max_concurrency=4,
     max_concurrency_limit=16,
-    prefill_chunk=DEFAULT_MAX_TEXT_TOKENS,
+    prefill_chunk=MAX_INPUT_TOKENS,
+    vision=VisionParameters(separable_encoder=True),
 )
 
 RECIPE = Recipe(
@@ -415,7 +516,7 @@ RECIPE = Recipe(
             served_model_name="MOSS-Image-Base",
         ),
     ),
-    context=MAX_TEXT_TOKENS,
+    context=MAX_INPUT_TOKENS,
     page_tokens=0,
     parameters=_DEFAULT_PARAMETERS,
     ranks=MappingProxyType(
@@ -426,7 +527,10 @@ RECIPE = Recipe(
                     for res in _DEFAULT_PARAMETERS.resolutions.parsed()
                 ),
                 max_text_tokens=_DEFAULT_PARAMETERS.max_text_tokens,
+                enable_edits=_DEFAULT_PARAMETERS.enable_edits,
             ),
         }
     ),
+    max_images=VISION_MAX_IMAGES,
+    image_bytes=_MOSS_IMAGE_VISION_BYTES,
 )

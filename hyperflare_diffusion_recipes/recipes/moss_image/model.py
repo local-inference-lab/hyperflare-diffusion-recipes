@@ -1,14 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Self-contained CUDA-graph-safe PyTorch modules for MOSS-Image text-to-image inference.
+"""Self-contained CUDA-graph-safe PyTorch modules for MOSS-Image unified T2I and edit inference.
 
 Implements:
 - `moss_image_sigmas` / `build_moss_sigma_tables`: V2 nearest-grid rectified-flow schedules.
+- `MOSSImageVisionState` / `MOSSImageVisionEncoder`: `AutoencoderKLFlux2` reference encoder
+  producing BN-normalized packed 128-channel latents from Helios `ImageSettings::Qwen` patches.
 - `MOSSImageTransformer`: fused-`qkv` 42-layer DiT with `_situ`, FP32 4D split-half RoPE,
-  dynamic fixed-bucket `text_length` masking, and optional layer skipping for CFG/SLG.
-- `MOSSQwen35TextEncoder`: CUDA-graph-safe Qwen3.5 text tower wrapper using pure-PyTorch
-  causal convolution and block-doubling UT triangular inversion for GatedDeltaNet.
+  dynamic fixed-bucket `text_length` masking, optional `ref-prefix-only-t0` reference-latent
+  KV attention, and optional layer skipping for CFG/SLG.
+- `MOSSQwen35TextEncoder`: CUDA-graph-safe Qwen3.5 text tower wrapper with zero-sync vision
+  token stripping, pure-PyTorch causal convolution, and block-doubling UT triangular inversion
+  for GatedDeltaNet.
 - `MOSSImageDenoiser`: single-step CFG + uncond skip-layer guidance wrapper with FP32 Euler update.
 - `MOSSImageDecoder`: FP32 `AutoencoderKLFlux2` decoder with BN denormalization and 2x2 unpatchify.
 """
@@ -16,6 +20,7 @@ Implements:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 import math
 
 from diffusers.models.autoencoders.autoencoder_kl_flux2 import AutoencoderKLFlux2
@@ -32,13 +37,25 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 from hyperflare_diffusion_recipes.components.flow_matching import (
     unit_range_rgb_to_uint8_hwc,
 )
+from hyperflare_diffusion_recipes.components.qwen_vision import (
+    sample_active_canvas_region,
+    unpatch_qwen_patches_to_canvas,
+)
 from hyperflare_diffusion_recipes.recipes.moss_image.recipe import (
     DEFAULT_FLOW_SHIFT,
     DEFAULT_GUIDANCE_SCALE,
     DEFAULT_PAD_TOKEN_ID,
     DEFAULT_TRAINING_SHIFT,
+    MAX_REF_LATENT_TOKENS,
     MAX_STEPS,
     NUM_TRAIN_TIMESTEPS,
+    PACKED_LATENT_DIM,
+    PATCH_SIZE,
+    QWEN35_IMAGE_TOKEN_ID,
+    QWEN35_VISION_END_TOKEN_ID,
+    QWEN35_VISION_START_TOKEN_ID,
+    VAE_REFERENCE_CANVASES,
+    VAE_SPATIAL_COMPRESSION,
 )
 
 
@@ -109,6 +126,277 @@ def _normalize_step_index(
     if isinstance(step_index, int):
         return torch.full((1,), step_index, dtype=torch.int64, device=device)
     return step_index.to(device=device, dtype=torch.int64).reshape(-1)
+
+
+def patchify_moss_latents(
+    latents: torch.Tensor, *, patch_size: int = PATCH_SIZE
+) -> torch.Tensor:
+    """Patchify `(B, C, H, W)` VAE latents into `(B, C*p*p, H//p, W//p)`."""
+    batch_size, channels, height, width = latents.shape
+    p = int(patch_size)
+    if height % p != 0 or width % p != 0:
+        raise ValueError(
+            f"latent spatial shape ({height}, {width}) must be divisible by patch_size={p}"
+        )
+    return (
+        latents.view(batch_size, channels, height // p, p, width // p, p)
+        .permute(0, 1, 3, 5, 2, 4)
+        .reshape(batch_size, channels * p * p, height // p, width // p)
+        .contiguous()
+    )
+
+
+def pack_moss_latents(latents: torch.Tensor) -> torch.Tensor:
+    """Pack `(B, C_packed, H_p, W_p)` patchified latents into `(B, H_p * W_p, C_packed)`."""
+    batch_size, channels, height, width = latents.shape
+    return (
+        latents.reshape(batch_size, channels, height * width)
+        .permute(0, 2, 1)
+        .contiguous()
+    )
+
+
+@dataclass
+class MOSSImageVisionState:
+    """Recipe-private device storage for per-slot encoded MOSS-Image reference VAE latents."""
+
+    feature_slots: int
+    request_slots: int
+    generation: torch.Tensor  # int64[request_slots]
+    count: torch.Tensor  # int32[request_slots]
+    feature_slot: torch.Tensor  # int32[1] (bound to ValueSource::ImageFeatureSlot)
+    vae_latents: torch.Tensor  # bf16[feature_slots, max_ref_tokens, packed_latent_dim]
+    vae_grid: torch.Tensor  # int32[feature_slots, 2] -> [ref_gh, ref_gw]
+    fslot_generation: torch.Tensor  # int64[feature_slots]
+    fslot_owner: torch.Tensor  # int32[feature_slots]
+
+    @classmethod
+    def allocate(
+        cls,
+        *,
+        feature_slots: int,
+        request_slots: int,
+        device: torch.device | str,
+        dtype: torch.dtype = torch.bfloat16,
+        max_ref_tokens: int = MAX_REF_LATENT_TOKENS,
+        packed_latent_dim: int = PACKED_LATENT_DIM,
+    ) -> MOSSImageVisionState:
+        return cls(
+            feature_slots=int(feature_slots),
+            request_slots=int(request_slots),
+            generation=torch.zeros((request_slots,), dtype=torch.int64, device=device),
+            count=torch.zeros((request_slots,), dtype=torch.int32, device=device),
+            feature_slot=torch.full((1,), -1, dtype=torch.int32, device=device),
+            vae_latents=torch.zeros(
+                (feature_slots, max_ref_tokens, packed_latent_dim),
+                dtype=dtype,
+                device=device,
+            ),
+            vae_grid=torch.zeros((feature_slots, 2), dtype=torch.int32, device=device),
+            fslot_generation=torch.zeros(
+                (feature_slots,), dtype=torch.int64, device=device
+            ),
+            fslot_owner=torch.full(
+                (feature_slots,), -1, dtype=torch.int32, device=device
+            ),
+        )
+
+    def clear(self) -> None:
+        self.generation.zero_()
+        self.count.zero_()
+        self.feature_slot.fill_(-1)
+        self.vae_latents.zero_()
+        self.vae_grid.zero_()
+        self.fslot_generation.zero_()
+        self.fslot_owner.fill_(-1)
+
+    def numeric_tensors(self) -> tuple[torch.Tensor, ...]:
+        return (
+            self.generation,
+            self.count,
+            self.vae_grid,
+            self.fslot_generation,
+            self.fslot_owner,
+        )
+
+    def zero_tensors(self) -> tuple[torch.Tensor, ...]:
+        return (
+            self.generation,
+            self.count,
+            self.vae_latents,
+            self.vae_grid,
+            self.fslot_generation,
+        )
+
+    def write_feature_slot(
+        self,
+        fslot_mask: torch.Tensor,
+        encoded_outputs: tuple[torch.Tensor, ...],
+    ) -> None:
+        vae_latents, vae_grid = encoded_outputs
+        self.vae_latents.copy_(
+            torch.where(
+                fslot_mask.view(self.feature_slots, 1, 1),
+                vae_latents.unsqueeze(0),
+                self.vae_latents,
+            )
+        )
+        self.vae_grid.copy_(
+            torch.where(
+                fslot_mask.view(self.feature_slots, 1),
+                vae_grid.unsqueeze(0),
+                self.vae_grid,
+            )
+        )
+
+
+class MOSSImageVisionEncoder(nn.Module):
+    """CUDA-graph-safe `AutoencoderKLFlux2` reference-image encoder for MOSS-Image edits.
+
+    Accepts Helios `ImageSettings::Qwen` `[-1, 1]` 16x16 patches `(patch_capacity, 1536)` and
+    `position_ids (patch_capacity, 2)`, reconstructs the RGB image on device, evaluates the
+    static 3-canvas aspect-ratio set (`vae_canvases`), runs `AutoencoderKLFlux2.encoder` +
+    `quant_conv` in the encoder's weight dtype (FP32), applies 2x2 patchify + FP32 BatchNorm
+    normalization, packs into `(max_ref_tokens, 128)`, and casts to `output_dtype`.
+    """
+
+    def __init__(
+        self,
+        vae: AutoencoderKLFlux2,
+        *,
+        patch_capacity: int,
+        vae_canvases: tuple[tuple[int, int], ...] = VAE_REFERENCE_CANVASES,
+        max_ref_tokens: int = MAX_REF_LATENT_TOKENS,
+        patch_size: int = PATCH_SIZE,
+        vae_spatial_compression: int = VAE_SPATIAL_COMPRESSION,
+        output_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        if not vae_canvases:
+            raise ValueError("vae_canvases must be nonempty")
+        if vae.encoder is None:
+            raise ValueError("MOSSImageVisionEncoder requires vae.encoder")
+        self.patch_capacity = int(patch_capacity)
+        self.max_ref_tokens = int(max_ref_tokens)
+        self.patch_size = int(patch_size)
+        self.vae_spatial_compression = int(vae_spatial_compression)
+        self.patch_stride = self.vae_spatial_compression * self.patch_size
+        self.vae_canvases = tuple((int(w), int(h)) for w, h in vae_canvases)
+        self.latent_channels = int(vae.config.latent_channels)
+        self.packed_latent_dim = (
+            self.latent_channels * self.patch_size * self.patch_size
+        )
+        self.batch_norm_eps = float(getattr(vae.config, "batch_norm_eps", 1e-4))
+        self.output_dtype = output_dtype
+        self.encoder = vae.encoder
+        self.quant_conv = vae.quant_conv
+        self.bn = vae.bn
+
+        for w, h in self.vae_canvases:
+            if w % self.patch_stride != 0 or h % self.patch_stride != 0:
+                raise ValueError(
+                    f"reference canvas {w}x{h} must be divisible by {self.patch_stride}"
+                )
+            n_tok = (h // self.patch_stride) * (w // self.patch_stride)
+            if n_tok > self.max_ref_tokens:
+                raise ValueError(
+                    f"reference canvas {w}x{h} has {n_tok} tokens > max_ref_tokens={self.max_ref_tokens}"
+                )
+
+        device = next(vae.encoder.parameters()).device
+        self.register_buffer(
+            "canvas_log_aspects",
+            torch.tensor(
+                [math.log(float(w) / float(h)) for w, h in self.vae_canvases],
+                dtype=torch.float32,
+                device=device,
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "vae_packed_grids",
+            torch.tensor(
+                [
+                    [h // self.patch_stride, w // self.patch_stride]
+                    for w, h in self.vae_canvases
+                ],
+                dtype=torch.int32,
+                device=device,
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "patch_arange",
+            torch.arange(self.patch_capacity, dtype=torch.int64, device=device),
+            persistent=False,
+        )
+        for idx, (w, h) in enumerate(self.vae_canvases):
+            gy = (torch.arange(h, dtype=torch.float32, device=device) + 0.5) / float(h)
+            gx = (torch.arange(w, dtype=torch.float32, device=device) + 0.5) / float(w)
+            self.register_buffer(f"vae_gy_{idx}", gy.view(1, h, 1), persistent=False)
+            self.register_buffer(f"vae_gx_{idx}", gx.view(1, 1, w), persistent=False)
+
+    def encode_image_tensor(self, img_m11: torch.Tensor) -> torch.Tensor:
+        """Encode `[B, 3, H, W]` in `[-1, 1]` into BN-normalized packed `(B, H_p*W_p, 128)` tokens."""
+        vae_dtype = next(self.encoder.parameters()).dtype
+        x = img_m11.to(dtype=vae_dtype).contiguous()
+        h = self.encoder(x)
+        if self.quant_conv is not None:
+            h = self.quant_conv(h)
+        raw_mu, _ = torch.chunk(h.float(), 2, dim=1)
+        patchified = patchify_moss_latents(raw_mu, patch_size=self.patch_size)
+        bn_mean = self.bn.running_mean.float().view(1, -1, 1, 1).to(patchified.device)
+        bn_std = torch.sqrt(
+            self.bn.running_var.float().view(1, -1, 1, 1).to(patchified.device)
+            + self.batch_norm_eps
+        )
+        normed = (patchified - bn_mean) / bn_std
+        return pack_moss_latents(normed).to(dtype=self.output_dtype)
+
+    def _encode_vae_canvas_padded(self, img_m11: torch.Tensor) -> torch.Tensor:
+        packed = self.encode_image_tensor(img_m11).squeeze(0)
+        n_tok = int(packed.shape[0])
+        if n_tok < self.max_ref_tokens:
+            pad = torch.zeros(
+                (self.max_ref_tokens - n_tok, self.packed_latent_dim),
+                dtype=self.output_dtype,
+                device=packed.device,
+            )
+            return torch.cat((packed, pad), dim=0)
+        return packed[: self.max_ref_tokens]
+
+    def forward(
+        self,
+        pixels: torch.Tensor,
+        position_ids: torch.Tensor,
+        num_patches: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode one Qwen-layout image into `(vae_latents[max_ref_tokens, 128], vae_grid[2])`."""
+        canvas, act_h, act_w = unpatch_qwen_patches_to_canvas(
+            pixels, position_ids, num_patches, self.patch_arange
+        )
+        log_aspect = torch.log(act_w / act_h.clamp_min(1.0))
+        best_idx = torch.argmin((self.canvas_log_aspects - log_aspect).abs()).reshape(1)
+
+        selected_vae = torch.zeros(
+            (self.max_ref_tokens, self.packed_latent_dim),
+            dtype=self.output_dtype,
+            device=pixels.device,
+        )
+        for idx in range(len(self.vae_canvases)):
+            is_sel = (best_idx == idx).view(1, 1)
+            vae_img = sample_active_canvas_region(
+                canvas,
+                act_h,
+                act_w,
+                getattr(self, f"vae_gy_{idx}"),
+                getattr(self, f"vae_gx_{idx}"),
+            )
+            vae_lat = self._encode_vae_canvas_padded(vae_img)
+            selected_vae = torch.where(is_sel, vae_lat, selected_vae)
+
+        vae_grid = self.vae_packed_grids.index_select(0, best_idx).squeeze(0)
+        return selected_vae, vae_grid
 
 
 class _RMSNorm(nn.Module):
@@ -259,6 +547,74 @@ class _Block(nn.Module):
         hidden, gate = self.proj["ffn_up_gate"](y.to(dtype)).chunk(2, -1)
         return x + self.proj["ffn_down"](_situ(hidden, gate)) * gate_f[:, None]
 
+    def forward_ref_kv(
+        self,
+        x_ref: torch.Tensor,
+        rope_ref: torch.Tensor,
+        ref_mod: torch.Tensor,
+        ref_self_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Advance prefix-only `t=0` reference tokens and return rotated `(k_ref_h, v_ref_h)`."""
+        shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = ref_mod.unbind(1)
+        y = self.norm1(x_ref) * (1 + scale_a[:, None]) + shift_a[:, None]
+        dtype = self.proj["qkv"].weight.dtype
+        q, k, v = self.proj["qkv"](y.to(dtype)).chunk(3, -1)
+        q = self.q_norm(q.unflatten(-1, (self.heads, -1)))
+        k = self.k_norm(k.unflatten(-1, (self.heads, -1)))
+        shape = (*v.shape[:2], self.heads, v.shape[-1] // self.heads)
+        q_h = _rotate(q, rope_ref).transpose(1, 2)
+        k_h = _rotate(k, rope_ref).transpose(1, 2)
+        v_h = v.reshape(shape).transpose(1, 2)
+        attn_out = (
+            F.scaled_dot_product_attention(
+                q_h.to(v_h.dtype), k_h.to(v_h.dtype), v_h, attn_mask=ref_self_mask
+            )
+            .transpose(1, 2)
+            .flatten(2)
+        )
+        x_ref = x_ref + self.proj["o"](attn_out) * gate_a[:, None]
+        y = self.norm2(x_ref) * (1 + scale_f[:, None]) + shift_f[:, None]
+        hidden, gate = self.proj["ffn_up_gate"](y.to(dtype)).chunk(2, -1)
+        x_ref = x_ref + self.proj["ffn_down"](_situ(hidden, gate)) * gate_f[:, None]
+        return x_ref, k_h, v_h
+
+    def forward_main_with_ref_kv(
+        self,
+        x_main: torch.Tensor,
+        rope_main: torch.Tensor,
+        mod: torch.Tensor,
+        k_ref_h: torch.Tensor,
+        v_ref_h: torch.Tensor,
+        main_attn_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Advance target+text tokens attending to `[target, text, valid_ref]` via cached ref KV."""
+        shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = mod.unbind(1)
+        y = self.norm1(x_main) * (1 + scale_a[:, None]) + shift_a[:, None]
+        dtype = self.proj["qkv"].weight.dtype
+        q, k, v = self.proj["qkv"](y.to(dtype)).chunk(3, -1)
+        q = self.q_norm(q.unflatten(-1, (self.heads, -1)))
+        k = self.k_norm(k.unflatten(-1, (self.heads, -1)))
+        shape = (*v.shape[:2], self.heads, v.shape[-1] // self.heads)
+        q_h = _rotate(q, rope_main).transpose(1, 2)
+        k_h = _rotate(k, rope_main).transpose(1, 2)
+        v_h = v.reshape(shape).transpose(1, 2)
+        k_all = torch.cat((k_h, k_ref_h), dim=2)
+        v_all = torch.cat((v_h, v_ref_h), dim=2)
+        attn_out = (
+            F.scaled_dot_product_attention(
+                q_h.to(v_all.dtype),
+                k_all.to(v_all.dtype),
+                v_all,
+                attn_mask=main_attn_mask,
+            )
+            .transpose(1, 2)
+            .flatten(2)
+        )
+        x_main = x_main + self.proj["o"](attn_out) * gate_a[:, None]
+        y = self.norm2(x_main) * (1 + scale_f[:, None]) + shift_f[:, None]
+        hidden, gate = self.proj["ffn_up_gate"](y.to(dtype)).chunk(2, -1)
+        return x_main + self.proj["ffn_down"](_situ(hidden, gate)) * gate_f[:, None]
+
 
 class _RoPE(nn.Module):
     """FP32 4D split-half RoPE `(r, f, h, w)` preserving precision across `.to(bfloat16)`."""
@@ -324,6 +680,27 @@ class _RoPE(nn.Module):
             dim=-1,
         )
         phase = torch.cat((image, text), dim=0).unsqueeze(-1) * bands
+        return torch.cat((phase.sin(), phase.cos()), dim=-2).flatten(-2).unsqueeze(0)
+
+    def forward_ref_coords(
+        self,
+        ref_h_coords: torch.Tensor,
+        ref_w_coords: torch.Tensor,
+    ) -> torch.Tensor:
+        """Build FP32 `(r=1, f=0, h, w)` split-half RoPE for reference-image tokens."""
+        device = ref_h_coords.device
+        bands = (
+            self.bands
+            if self.bands.dtype == torch.float32
+            else self._default_bands(device)
+        )
+        n_ref = int(ref_h_coords.numel())
+        ref_r = torch.ones((n_ref,), dtype=torch.float32, device=device)
+        ref_f = torch.zeros((n_ref,), dtype=torch.float32, device=device)
+        ref = torch.stack(
+            (ref_r, ref_f, ref_h_coords.float(), ref_w_coords.float()), dim=-1
+        )
+        phase = ref.unsqueeze(-1) * bands
         return torch.cat((phase.sin(), phase.cos()), dim=-2).flatten(-2).unsqueeze(0)
 
     def forward(
@@ -466,9 +843,13 @@ class MOSSImageTransformer(nn.Module):
         text_f_coords: torch.Tensor | None = None,
         img_valid_mask: torch.Tensor | None = None,
         text_positions: torch.Tensor | None = None,
+        ref_latents: torch.Tensor | None = None,
+        ref_grid: torch.Tensor | None = None,
+        has_ref_image: torch.Tensor | None = None,
+        ref_positions: torch.Tensor | None = None,
         skip_layers: frozenset[int] = frozenset(),
     ) -> torch.Tensor:
-        """Run one single-sample `[1, N_img, C]` forward with optional dynamic `text_length` masking."""
+        """Run one single-sample `[1, N_img, C]` forward with optional text masking and ref-KV."""
         n_img = int(hidden_states.shape[1])
         text_bucket_len = int(encoder_hidden_states.shape[1])
         device = hidden_states.device
@@ -511,6 +892,8 @@ class MOSSImageTransformer(nn.Module):
             )
             text_attn_mask = None
             joint_attn_mask = None
+            img_ones = None
+            text_valid = None
 
         rope = self.rope.forward_coords(
             h_coords, w_coords, text_bucket_len, image_f, text_f_coords
@@ -519,9 +902,67 @@ class MOSSImageTransformer(nn.Module):
             encoder_hidden_states, rope[:, n_img:], attn_mask=text_attn_mask
         )
         x = torch.cat((video, text), dim=1)
-        for layer_idx, layer in enumerate(self.layers):
-            if layer_idx not in skip_layers:
-                x = layer(x, rope, mod, attn_mask=joint_attn_mask)
+
+        if ref_latents is None:
+            for layer_idx, layer in enumerate(self.layers):
+                if layer_idx not in skip_layers:
+                    x = layer(x, rope, mod, attn_mask=joint_attn_mask)
+        else:
+            if ref_grid is None or has_ref_image is None:
+                raise ValueError(
+                    "ref_grid and has_ref_image are required when ref_latents is provided"
+                )
+            max_ref_tokens = int(ref_latents.shape[1])
+            ref_pos = (
+                torch.arange(max_ref_tokens, device=device, dtype=torch.int32)
+                if ref_positions is None
+                else ref_positions
+            )
+            grid_flat = ref_grid.to(device=device, dtype=torch.int32).reshape(-1)
+            raw_gh, raw_gw = grid_flat[0], grid_flat[1]
+            ref_gh = raw_gh.clamp(min=1)
+            ref_gw = raw_gw.clamp(min=1)
+            ref_num = (raw_gh * raw_gw).clamp(0, max_ref_tokens)
+            ref_active = has_ref_image.to(device=device).reshape(1) > 0
+            ref_valid = ref_active & (ref_pos < ref_num)
+            # Keep position 0 unmasked when inactive so ref self-attention softmax stays finite.
+            ref_self_mask = (ref_valid | (ref_pos == 0)).view(1, 1, 1, max_ref_tokens)
+
+            row = torch.div(ref_pos, ref_gw, rounding_mode="floor").float()
+            col = (ref_pos % ref_gw).float()
+            ref_h_coords = row - (ref_gh.float() - 1.0) / 2.0
+            ref_w_coords = col - (ref_gw.float() - 1.0) / 2.0
+            rope_ref = self.rope.forward_ref_coords(ref_h_coords, ref_w_coords).to(
+                video.dtype
+            )
+            ref_mod, _ = self._compute_modulations(torch.zeros_like(timestep), batch=1)
+
+            if img_ones is None:
+                img_ones = (
+                    torch.ones((n_img,), dtype=torch.bool, device=device)
+                    if img_valid_mask is None
+                    else img_valid_mask
+                )
+            if text_valid is None:
+                text_valid = torch.ones(
+                    (text_bucket_len,), dtype=torch.bool, device=device
+                )
+            main_attn_mask = torch.cat((img_ones, text_valid, ref_valid), dim=0).view(
+                1, 1, 1, n_img + text_bucket_len + max_ref_tokens
+            )
+
+            x_ref = self.video_embedder(
+                ref_latents.to(self.video_embedder.weight.dtype).contiguous()
+            )
+            for layer_idx, layer in enumerate(self.layers):
+                x_ref, k_ref_h, v_ref_h = layer.forward_ref_kv(
+                    x_ref, rope_ref, ref_mod, ref_self_mask
+                )
+                if layer_idx not in skip_layers:
+                    x = layer.forward_main_with_ref_kv(
+                        x, rope, mod, k_ref_h, v_ref_h, main_attn_mask
+                    )
+
         x = self.final_norm_video(x[:, :n_img].to(self.final_norm_video.weight.dtype))
         x = x * (1 + head[:, 1, None]) + head[:, 0, None]
         return self.final_linear_video(x.to(self.final_linear_video.weight.dtype))
@@ -741,11 +1182,21 @@ class MOSSQwen35TextEncoder(nn.Module):
         *,
         max_text_tokens: int,
         pad_token_id: int = DEFAULT_PAD_TOKEN_ID,
+        image_token_id: int = QWEN35_IMAGE_TOKEN_ID,
+        vision_start_token_id: int | None = QWEN35_VISION_START_TOKEN_ID,
+        vision_end_token_id: int | None = QWEN35_VISION_END_TOKEN_ID,
     ) -> None:
         super().__init__()
         self.text_model = text_model
         self.max_text_tokens = int(max_text_tokens)
         self.pad_token_id = int(pad_token_id)
+        self.image_token_id = int(image_token_id)
+        self.vision_start_token_id = (
+            None if vision_start_token_id is None else int(vision_start_token_id)
+        )
+        self.vision_end_token_id = (
+            None if vision_end_token_id is None else int(vision_end_token_id)
+        )
 
         self.register_buffer(
             "gdn_upper_mask",
@@ -760,6 +1211,46 @@ class MOSSQwen35TextEncoder(nn.Module):
             torch.arange(self.max_text_tokens, dtype=torch.int32),
             persistent=False,
         )
+
+    def compact_input_ids(
+        self,
+        raw_ids: torch.Tensor,
+        raw_len: torch.Tensor,
+        raw_vis_idx: torch.Tensor | None = None,
+        *,
+        max_text_tokens: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Strip `<|image_pad|>`, `<|vision_start|>`, `<|vision_end|>`, and vision-indexed tokens."""
+        out_cap = (
+            self.max_text_tokens if max_text_tokens is None else int(max_text_tokens)
+        )
+        ids_1d = raw_ids.reshape(-1).to(torch.long)
+        t_in = int(ids_1d.shape[0])
+        device = ids_1d.device
+        in_pos = torch.arange(t_in, dtype=torch.int64, device=device)
+        live = in_pos < raw_len.to(device=device, dtype=torch.int64).reshape(1)
+
+        is_vision = ids_1d == self.image_token_id
+        if self.vision_start_token_id is not None:
+            is_vision = is_vision | (ids_1d == self.vision_start_token_id)
+        if self.vision_end_token_id is not None:
+            is_vision = is_vision | (ids_1d == self.vision_end_token_id)
+        if raw_vis_idx is not None:
+            is_vision = is_vision | (raw_vis_idx.reshape(-1).to(device=device) >= 0)
+
+        keep = live & (~is_vision)
+        dst_pos = torch.cumsum(keep.to(torch.int64), dim=0) - 1
+        kept_len = keep.sum(dtype=torch.int64).clamp(0, out_cap)
+
+        compacted = torch.full(
+            (out_cap + 1,), self.pad_token_id, dtype=torch.long, device=device
+        )
+        valid_write = keep & (dst_pos < out_cap)
+        safe_dst = torch.where(valid_write, dst_pos.clamp(0, out_cap - 1), out_cap)
+        compacted.scatter_(0, safe_dst, ids_1d)
+        clean_ids = compacted[:out_cap].unsqueeze(0).contiguous()
+        clean_len = kept_len.clamp_min(1).to(torch.int32).reshape(1)
+        return clean_ids, clean_len
 
     def _run_layers(
         self,
@@ -857,6 +1348,7 @@ class MOSSImageDenoiser(nn.Module):
         patch_stride: int = 16,
         max_steps: int = MAX_STEPS,
         max_text_tokens: int = 512,
+        max_ref_tokens: int = 0,
         flow_shift: float = DEFAULT_FLOW_SHIFT,
         training_shift: float = DEFAULT_TRAINING_SHIFT,
         num_train_timesteps: int = NUM_TRAIN_TIMESTEPS,
@@ -868,6 +1360,7 @@ class MOSSImageDenoiser(nn.Module):
         self.patch_stride = int(patch_stride)
         self.max_steps = int(max_steps)
         self.max_text_tokens = int(max_text_tokens)
+        self.max_ref_tokens = int(max_ref_tokens)
         self.uncond_skip_layers = _validate_skip_layers(
             uncond_skip_layers, len(transformer.layers)
         )
@@ -919,6 +1412,14 @@ class MOSSImageDenoiser(nn.Module):
             torch.ones((self.patch_tokens,), dtype=torch.bool),
             persistent=False,
         )
+        if self.max_ref_tokens > 0:
+            self.register_buffer(
+                "ref_positions",
+                torch.arange(self.max_ref_tokens, dtype=torch.int32),
+                persistent=False,
+            )
+        else:
+            self.ref_positions = None
 
     def _select_resolution_coords(
         self,
@@ -946,6 +1447,9 @@ class MOSSImageDenoiser(nn.Module):
         image_height: torch.Tensor,
         step_count: int | torch.Tensor,
         guidance_scale: float | torch.Tensor = DEFAULT_GUIDANCE_SCALE,
+        ref_latents: torch.Tensor | None = None,
+        ref_grid: torch.Tensor | None = None,
+        has_ref_image: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Predict combined CFG+SLG velocity and apply one FP32 Euler denoising step."""
         device = latents.device
@@ -960,6 +1464,14 @@ class MOSSImageDenoiser(nn.Module):
 
         h_coords, w_coords = self._select_resolution_coords(image_width, image_height)
         prompt_len = int(prompt_embeds.shape[1])
+        ref_kwargs: dict[str, torch.Tensor | None] = {}
+        if ref_latents is not None:
+            ref_kwargs = {
+                "ref_latents": ref_latents,
+                "ref_grid": ref_grid,
+                "has_ref_image": has_ref_image,
+                "ref_positions": self.ref_positions,
+            }
 
         v_cond = self.transformer.forward_packed(
             latents,
@@ -972,6 +1484,7 @@ class MOSSImageDenoiser(nn.Module):
             img_valid_mask=self.img_valid_mask,
             text_positions=self.text_positions[:prompt_len],
             skip_layers=frozenset(),
+            **ref_kwargs,
         ).float()
 
         if isinstance(guidance_scale, (int, float)):
@@ -988,7 +1501,9 @@ class MOSSImageDenoiser(nn.Module):
                     text_f_coords=self.text_f_coords[
                         : int(self.uncond_prompt_embeds.shape[1])
                     ],
+                    img_valid_mask=self.img_valid_mask,
                     skip_layers=self.uncond_skip_layers,
+                    **ref_kwargs,
                 ).float()
                 velocity = v_uncond + float(guidance_scale) * (v_cond - v_uncond)
         else:
@@ -1002,7 +1517,9 @@ class MOSSImageDenoiser(nn.Module):
                 text_f_coords=self.text_f_coords[
                     : int(self.uncond_prompt_embeds.shape[1])
                 ],
+                img_valid_mask=self.img_valid_mask,
                 skip_layers=self.uncond_skip_layers,
+                **ref_kwargs,
             ).float()
             scale = guidance_scale.to(device=device, dtype=torch.float32).reshape(
                 1, 1, 1
