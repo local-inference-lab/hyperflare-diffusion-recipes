@@ -1413,3 +1413,53 @@ def test_qwen_image_21_e2e_export_inspect_and_native_flare_serve(tmp_path: Path)
         f"flare run did not exit cleanly on SIGTERM (code {server_proc.returncode})\n"
         f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     )
+
+
+def test_qwen_image_21_decoder_rgba_channel_selection():
+    def _make_vae(out_channels: int) -> AutoencoderKLQwenImage21:
+        return AutoencoderKLQwenImage21(
+            base_dim=8,
+            decoder_base_dim=8,
+            z_dim=4,
+            dim_mult=[1, 2, 2],
+            num_res_blocks=1,
+            attn_scales=[],
+            temperal_downsample=[False, True],
+            latents_mean=[0.1, -0.2, 0.3, -0.4],
+            latents_std=[1.1, 0.9, 1.2, 0.8],
+            is_residual=True,
+            in_channels=out_channels,
+            out_channels=out_channels,
+            patch_size=None,
+            scale_factor_temporal=2,
+            scale_factor_spatial=4,
+        ).eval()
+
+    torch.manual_seed(0)
+    vae4 = _make_vae(4)
+    vae3 = _make_vae(3)
+    # Unpacked latents: width=32, height=16, spatial_compression=4 -> 8x4 = 32 tokens, z_dim=4.
+    latents = torch.randn(1, 32, 4, dtype=torch.float32)
+
+    with torch.no_grad():
+        dec4_auto = QwenImage21Decoder(vae4, width=32, height=16, squeeze_batch=True, rgba=None)
+        assert dec4_auto.output_channels == 4
+        out4 = dec4_auto(latents)
+        assert out4.shape == (16, 32, 4)
+        assert out4.dtype == torch.uint8
+        assert out4.is_contiguous()
+
+        dec4_rgb = QwenImage21Decoder(vae4, width=32, height=16, squeeze_batch=True, rgba=False)
+        assert dec4_rgb.output_channels == 3
+        out4_rgb = dec4_rgb(latents)
+        assert out4_rgb.shape == (16, 32, 3)
+        assert out4_rgb.dtype == torch.uint8
+
+        dec3_auto = QwenImage21Decoder(vae3, width=32, height=16, squeeze_batch=True, rgba=None)
+        assert dec3_auto.output_channels == 3
+        out3 = dec3_auto(latents)
+        assert out3.shape == (16, 32, 3)
+        assert out3.dtype == torch.uint8
+
+    with pytest.raises(ValueError, match="requires 4 VAE output channels"):
+        QwenImage21Decoder(vae3, width=32, height=16, squeeze_batch=True, rgba=True)

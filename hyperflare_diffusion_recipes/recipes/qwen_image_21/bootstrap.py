@@ -155,12 +155,15 @@ def prepare_from_modules(
             vae_spatial_compression=spatial_compression,
         )
 
+    output_channels = 4 if int(vae.config.out_channels) >= 4 else 3
+
     def build_decoder(spec: DiffusionResolutionSpec) -> QwenImage21Decoder:
         return QwenImage21Decoder(
             vae,
             width=spec.width,
             height=spec.height,
             squeeze_batch=False,
+            rgba=(output_channels == 4),
         )
 
     frontend, assets = prepare_diffusion_frontend_and_assets(
@@ -195,6 +198,7 @@ def prepare_from_modules(
         extra_resources=(transformer,),
         prompt_shape=prompt_shape,
         rebuild_weights=declare_qwen_image_21_weights(encode_stage, transformer, vae),
+        output_channels=output_channels,
     )
 
 

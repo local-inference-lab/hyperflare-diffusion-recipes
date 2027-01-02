@@ -246,6 +246,22 @@ def unit_range_rgb_to_uint8_hwc(
     return _format_hwc_uint8(unit, truncate=not round_nearest)
 
 
+def unit_range_rgba_to_uint8_hwc(
+    image: torch.Tensor,
+    *,
+    round_nearest: bool = True,
+) -> torch.Tensor:
+    """Convert `[-1, 1]` VAE RGBA output to contiguous `uint8` HWC pixels on device.
+
+    Accepts `(4, H, W)` and returns `uint8[H, W, 4]`, or accepts `(B, 4, H, W)`
+    and returns `uint8[B, H, W, 4]`.
+    """
+    if image.ndim not in (3, 4) or image.shape[-3] != 4:
+        raise ValueError(f"expected image shape (4, H, W) or (B, 4, H, W), got {tuple(image.shape)}")
+    unit = (image.to(torch.float32) * 0.5 + 0.5).clamp(0.0, 1.0)
+    return _format_hwc_uint8(unit, truncate=not round_nearest)
+
+
 @dataclass(frozen=True)
 class UniPCBH2Tables:
     """Precomputed FP32 UniPC-BH2 lookup tables indexed by `[total_steps, step_index]`."""
