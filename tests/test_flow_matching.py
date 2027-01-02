@@ -80,6 +80,16 @@ def test_z_image_turbo_sigmas_and_euler_step_match_diffusers(num_steps):
         assert torch.allclose(latents_ours, latents_ref, atol=1e-6, rtol=0.0)
 
 
+def test_flow_match_shifted_sigmas_dynamic_shifting_returns_float32():
+    sigmas, timesteps = flow_match_shifted_sigmas(4, use_dynamic_shifting=True, mu=1.15)
+    assert sigmas.dtype == torch.float32
+    assert timesteps.dtype == torch.float32
+    assert sigmas.shape == (5,)
+    assert timesteps.shape == (4,)
+    assert float(sigmas[-1].item()) == 0.0
+    assert torch.allclose(timesteps, 1.0 - sigmas[:-1], atol=1e-6, rtol=0.0)
+
+
 def test_euler_velocity_step_noise_ward_and_per_row_indices():
     sigmas = torch.tensor([1.0, 0.6, 0.2, 0.0], dtype=torch.float32)
     latents = torch.ones((2, 4), dtype=torch.float32)
