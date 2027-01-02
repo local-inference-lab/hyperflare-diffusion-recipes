@@ -66,7 +66,6 @@ from hyperflare_diffusion_recipes.recipes.minimax_h3_image.recipe import (
     MiniMaxH3ImageParameters,
 )
 from hyperflare_diffusion_recipes.recipes.qwen_image_21.bootstrap import declare_qwen_image_21_weights
-from hyperflare_diffusion_recipes.recipes.qwen_image_21.model import QwenImage21PrefixEncoder
 from hyperflare_diffusion_recipes.recipes.z_image_turbo.bootstrap import declare_z_image_turbo_weights
 from hyperflare_diffusion_recipes.recipes.z_image_turbo.model import (
     ZImageTurboDecoder,
@@ -839,7 +838,7 @@ def test_diffusion_recipes_declare_weights_cover_active_parameters():
         )
     )
 
-    # 2. Qwen-Image-2.1: `encode_stage.transformer` alias must not duplicate `dit` views.
+    # 2. Qwen-Image-2.1 unified edit: keep visual, language model, transformer, and full VAE.
     q21_transformer = QwenImage21Transformer2DModel(
         patch_size=1,
         in_channels=4,
@@ -850,7 +849,8 @@ def test_diffusion_recipes_declare_weights_cover_active_parameters():
         context_in_dim=24,
         axes_dims_rope=(2, 2, 4),
     )
-    q21_encode = QwenImage21PrefixEncoder(qwen3_vl, q21_transformer, drop_idx=2, max_prefix_tokens=16)
+    q21_visual = qwen3_vl.model.visual
+    q21_lm = qwen3_vl.model.language_model
     q21_vae = AutoencoderKLQwenImage21(
         base_dim=8,
         z_dim=4,
@@ -859,21 +859,17 @@ def test_diffusion_recipes_declare_weights_cover_active_parameters():
         temperal_downsample=[False],
     )
     q21_expected = {
-        **{f"encode.embed_tokens.{k}": p for k, p in q21_encode.embed_tokens.named_parameters()},
-        **{f"encode.layers.{k}": p for k, p in q21_encode.layers.named_parameters()},
+        **{f"visual.{k}": p for k, p in q21_visual.named_parameters()},
+        **{f"encode.embed_tokens.{k}": p for k, p in q21_lm.embed_tokens.named_parameters()},
+        **{f"encode.layers.{k}": p for k, p in q21_lm.layers.named_parameters()},
         **{f"transformer.{k}": p for k, p in q21_transformer.named_parameters()},
-        **{f"vae.post_quant_conv.{k}": p for k, p in q21_vae.post_quant_conv.named_parameters()},
-        **{f"vae.decoder.{k}": p for k, p in q21_vae.decoder.named_parameters()},
+        **{f"vae.{k}": p for k, p in q21_vae.named_parameters()},
     }
     q21_excluded = {
-        **{f"vl.visual.{k}": p for k, p in qwen3_vl.model.visual.named_parameters()},
         **{f"vl.lm_head.{k}": p for k, p in qwen3_vl.lm_head.named_parameters()},
-        **{f"vl.norm.{k}": p for k, p in qwen3_vl.model.language_model.norm.named_parameters()},
-        **{f"vae.encoder.{k}": p for k, p in q21_vae.encoder.named_parameters()},
-        **{f"vae.quant_conv.{k}": p for k, p in q21_vae.quant_conv.named_parameters()},
     }
     _assert_weight_declaration_coverage(
-        declare_qwen_image_21_weights(q21_encode, q21_transformer, q21_vae),
+        declare_qwen_image_21_weights(q21_visual, q21_lm, q21_transformer, q21_vae),
         expected_tensors=q21_expected,
         excluded_tensors=q21_excluded,
     )

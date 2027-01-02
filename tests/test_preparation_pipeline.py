@@ -24,7 +24,10 @@ from hyperflare_diffusion_recipes.components.preparation import (
     COMPLETION_RECORD_FIELDS,
     STATUS_FINISHED,
     STATUS_RUNNING,
+    DiffusionExecutionBuffers,
+    DiffusionResolutionSpec,
 )
+from hyperflare_diffusion_recipes.components.state_layout import DiffusionStateLayout
 from hyperflare_diffusion_recipes.parameters import DiffusionResolutionsParameters
 from hyperflare_diffusion_recipes.recipes import resolve
 from hyperflare_diffusion_recipes.recipes.minimax_h3_image.bootstrap import (
@@ -609,3 +612,44 @@ def test_minimax_h3_image_end_to_end_graph_capture_and_replay(tmp_path):
         assert rgb_portrait.is_contiguous()
     finally:
         prepared.close()
+
+
+def test_diffusion_execution_buffers_output_channels():
+    layout = DiffusionStateLayout.from_diffusion_specs(
+        prompt_shape=(8, 16),
+        latent_shape=(4, 8),
+        prompt_dtype=torch.float32,
+        latent_dtype=torch.float32,
+    )
+    res = (DiffusionResolutionSpec(width=32, height=16, patch_tokens=4),)
+    buf_rgb = DiffusionExecutionBuffers.allocate(
+        max_active=1,
+        max_text_tokens=8,
+        layout=layout,
+        resolutions=res,
+        device=torch.device("cpu"),
+    )
+    assert buf_rgb.rgb_outputs[res[0].output_buffer_name].shape == (1, 16, 32, 3)
+    assert buf_rgb.rgb_outputs[res[0].output_buffer_name].dtype == torch.uint8
+
+    buf_rgba = DiffusionExecutionBuffers.allocate(
+        max_active=1,
+        max_text_tokens=8,
+        layout=layout,
+        resolutions=res,
+        device=torch.device("cpu"),
+        output_channels=4,
+    )
+    assert buf_rgba.rgb_outputs[res[0].output_buffer_name].shape == (1, 16, 32, 4)
+    assert buf_rgba.rgb_outputs[res[0].output_buffer_name].dtype == torch.uint8
+
+    for bad in (2, 5):
+        with pytest.raises(ValueError, match="output_channels must be 3 or 4"):
+            DiffusionExecutionBuffers.allocate(
+                max_active=1,
+                max_text_tokens=8,
+                layout=layout,
+                resolutions=res,
+                device=torch.device("cpu"),
+                output_channels=bad,
+            )

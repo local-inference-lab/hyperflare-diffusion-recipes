@@ -22,6 +22,7 @@ from hyperflare_diffusion_recipes.components.flow_matching import (
     imagenet_rgb_to_uint8_hwc,
     minimax_h3_image_sigmas,
     unit_range_rgb_to_uint8_hwc,
+    unit_range_rgba_to_uint8_hwc,
 )
 
 
@@ -125,6 +126,38 @@ def test_unit_range_rgb_to_uint8_hwc_matches_vae_image_processor():
     single = unit_range_rgb_to_uint8_hwc(rgb[0], round_nearest=True)
     assert single.shape == (12, 10, 3)
     assert torch.equal(single, actual[0])
+
+
+def test_unit_range_rgba_to_uint8_hwc():
+    rgba = torch.tensor(
+        [
+            [
+                [[-1.5, -1.0, 0.0], [0.5, 1.0, 1.5]],
+                [[0.0, 0.25, -0.5], [1.0, -1.0, 0.0]],
+                [[-1.0, 0.0, 1.0], [-0.25, 0.75, 0.5]],
+                [[-1.0, 0.0, 1.0], [0.2, -0.4, 2.0]],
+            ]
+        ],
+        dtype=torch.float32,
+    )
+    actual = unit_range_rgba_to_uint8_hwc(rgba, round_nearest=True)
+    assert actual.shape == (1, 2, 3, 4)
+    assert actual.dtype == torch.uint8
+    assert actual.is_contiguous()
+    expected = torch.round((rgba * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).to(torch.uint8).permute(0, 2, 3, 1)
+    assert torch.equal(actual, expected)
+
+    trunc = unit_range_rgba_to_uint8_hwc(rgba, round_nearest=False)
+    expected_trunc = ((rgba * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).to(torch.uint8).permute(0, 2, 3, 1)
+    assert torch.equal(trunc, expected_trunc)
+
+    single = unit_range_rgba_to_uint8_hwc(rgba[0], round_nearest=True)
+    assert single.shape == (2, 3, 4)
+    assert single.is_contiguous()
+    assert torch.equal(single, actual[0])
+
+    with pytest.raises(ValueError, match="expected image shape"):
+        unit_range_rgba_to_uint8_hwc(torch.zeros((3, 4, 4), dtype=torch.float32))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required for graph capture check")
