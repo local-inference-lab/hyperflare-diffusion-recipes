@@ -6,9 +6,10 @@ CUDA-graph-safe preparation components, and test suites for
 [Hyperflare](https://github.com/NVIDIA/hyperflare-inference) (Flare / Helios).
 Repository layout:
 
-- `hyperflare_diffusion_recipes/recipes/`: 12 model recipes across 13 checkpoints
+- `hyperflare_diffusion_recipes/recipes/`: 13 model recipes across 15 checkpoints
   (`acestep_v15`, `cosmos3_super`, `cosmos3_t2i`, `flux2_klein`, `krea2`,
-  `ltx25`, `minimax_h3`, `minimax_h3_image`, `qwen_image_21` including
+  `ltx25`, `minimax_h3`, `minimax_h3_image`, `moss_image` including
+  `moss-image-sft` and `moss-image-base`, `qwen_image_21` including
   `qwen-image-2.1-turbo` and `qwen-image-2.1`, `qwen_image_edit`, `wan22_ti2v`,
   and `z_image_turbo`).
 - `hyperflare_diffusion_recipes/components/`: reusable CUDA-graph-safe
