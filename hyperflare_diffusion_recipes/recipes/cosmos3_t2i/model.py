@@ -29,13 +29,18 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from diffusers.models.autoencoders.autoencoder_kl_wan import AutoencoderKLWan, unpatchify as wan_unpatchify
-from diffusers.models.transformers.transformer_cosmos3 import Cosmos3OmniTransformer
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from diffusers.models.autoencoders.autoencoder_kl_wan import AutoencoderKLWan
+from diffusers.models.autoencoders.autoencoder_kl_wan import (
+    unpatchify as wan_unpatchify,
+)
+from diffusers.models.transformers.transformer_cosmos3 import Cosmos3OmniTransformer
+from torch import nn
 
-from hyperflare_diffusion_recipes.components.flow_matching import unit_range_rgb_to_uint8_hwc
+from hyperflare_diffusion_recipes.components.flow_matching import (
+    unit_range_rgb_to_uint8_hwc,
+)
 from hyperflare_diffusion_recipes.components.omni_text import (
     OmniTextPool,
     PreparedPagedAttention,
@@ -43,7 +48,10 @@ from hyperflare_diffusion_recipes.components.omni_text import (
     TextMetadata,
     compute_kv_write_slots_and_seqlens,
 )
-from hyperflare_diffusion_recipes.components.philox import PhiloxGaussianNoise, philox_normal
+from hyperflare_diffusion_recipes.components.philox import (
+    PhiloxGaussianNoise,
+    philox_normal,
+)
 from hyperflare_diffusion_recipes.recipes.cosmos3_t2i.recipe import (
     DEFAULT_MAX_TEXT_TOKENS,
     DISTILLED_SIGMAS,
@@ -472,11 +480,10 @@ class Cosmos3TextPrefixEncoder(nn.Module):
         batch_size, raw_seq_len = input_ids.shape
         device = input_ids.device
 
-        if positions is not None:
-            if positions.ndim != 3 or tuple(positions.shape) != (batch_size, raw_seq_len, 3):
-                raise ValueError(
-                    f"expected 3-D positions ({batch_size}, {raw_seq_len}, 3), got {tuple(positions.shape)}"
-                )
+        if positions is not None and tuple(positions.shape) != (batch_size, raw_seq_len, 3):
+            raise ValueError(
+                f"expected 3-D positions ({batch_size}, {raw_seq_len}, 3), got {tuple(positions.shape)}"
+            )
         if vision_token_indices is not None:
             if vision_token_indices.ndim != 2 or tuple(vision_token_indices.shape) != (batch_size, raw_seq_len):
                 raise ValueError(
@@ -1051,6 +1058,7 @@ class Cosmos3WanDecoder(nn.Module):
         height: int | None = None,
         latent_patch_size: int = LATENT_PATCH_SIZE,
         squeeze_batch: bool = True,
+        tile_size: int = 0,
     ) -> None:
         super().__init__()
         cfg = vae.config
@@ -1063,6 +1071,9 @@ class Cosmos3WanDecoder(nn.Module):
         self.latent_height = None if height is None else height // self.vae_spatial_compression
         self.latent_width = None if width is None else width // self.vae_spatial_compression
         self.squeeze_batch = bool(squeeze_batch)
+        if type(tile_size) is not int or tile_size < 0 or tile_size % (4 * self.vae_spatial_compression):
+            raise ValueError("tile_size must be zero or a positive multiple of four latent pixels")
+        self.tile_latents = tile_size // self.vae_spatial_compression
 
         self.post_quant_conv = vae.post_quant_conv
         self.decoder = vae.decoder
@@ -1079,6 +1090,47 @@ class Cosmos3WanDecoder(nn.Module):
         self.register_buffer(
             "latents_inv_std", inv_std.view(1, self.latent_channels, 1, 1, 1).contiguous(), persistent=False
         )
+
+    @staticmethod
+    def _blend(previous: torch.Tensor, tile: torch.Tensor, dim: int, overlap: int) -> None:
+        """Apply Wan's linear overlap ramp, shortened at a partial edge tile."""
+        extent = min(tile.shape[dim], overlap)
+        left = previous.narrow(dim, previous.shape[dim] - extent, extent)
+        right = tile.narrow(dim, 0, extent)
+        shape = [1] * tile.ndim
+        shape[dim] = extent
+        ramp = torch.arange(extent + 1, device=tile.device, dtype=torch.float32) / extent
+        # Match the two separately rounded scalar products in Diffusers blend_v and blend_h.
+        a = (left * ramp.flip(0)[:extent].view(shape)).to(tile.dtype)
+        b = (right * ramp[:extent].view(shape)).to(tile.dtype)
+        right.copy_(a + b)
+
+    def _decode_tiled(self, z: torch.Tensor) -> torch.Tensor:
+        """Decode one frame in raster order, keeping only one row of neighboring tiles."""
+        side = self.tile_latents
+        stride = side * 3 // 4
+        scale = self.vae_spatial_compression // (self.vae_patch_size or 1)
+        overlap = (side - stride) * scale
+        height, width = z.shape[-2:]
+        output = z.new_empty((z.shape[0], 3 * (self.vae_patch_size or 1) ** 2, 1, height * scale, width * scale))
+        neighbors: list[torch.Tensor] = []
+        for y in range(0, height, stride):
+            for column, x in enumerate(range(0, width, stride)):
+                hidden = self.post_quant_conv(z[..., y : y + side, x : x + side])
+                tile = self.decoder(hidden, feat_cache=None, first_chunk=True)
+                # Wan blends vertically before horizontally, in packed pixel space.
+                if y:
+                    self._blend(neighbors[column], tile, -2, overlap)
+                if column:
+                    self._blend(neighbors[column - 1], tile, -1, overlap)
+                if y:
+                    neighbors[column] = tile
+                else:
+                    neighbors.append(tile)
+                output[..., y * scale : (y + stride) * scale, x * scale : (x + stride) * scale].copy_(
+                    tile[..., : stride * scale, : stride * scale]
+                )
+        return output
 
     def forward(self, latents: torch.Tensor) -> torch.Tensor:
         """Decode packed 3-D or 5-D `(B, z_dim, 1, H_lat, W_lat)` latents into `uint8` HWC RGB."""
@@ -1100,8 +1152,11 @@ class Cosmos3WanDecoder(nn.Module):
         inv_std = self.latents_inv_std.to(device=latents.device, dtype=decode_dtype)
         z_raw = latents.to(decode_dtype) / inv_std + mean
 
-        hidden = self.post_quant_conv(z_raw)
-        decoded = self.decoder(hidden, feat_cache=None, first_chunk=True)
+        if self.tile_latents and max(z_raw.shape[-2:]) > self.tile_latents:
+            decoded = self._decode_tiled(z_raw)
+        else:
+            hidden = self.post_quant_conv(z_raw)
+            decoded = self.decoder(hidden, feat_cache=None, first_chunk=True)
         if self.vae_patch_size is not None:
             decoded = wan_unpatchify(decoded, patch_size=self.vae_patch_size)
         decoded = torch.clamp(decoded, min=-1.0, max=1.0)

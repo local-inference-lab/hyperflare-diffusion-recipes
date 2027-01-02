@@ -18,20 +18,27 @@ and `AutoencoderKLWan` decoder.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, field, fields as dataclass_fields
 import hashlib
 import json
-from pathlib import Path
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from dataclasses import fields as dataclass_fields
+from pathlib import Path
 from typing import Any
 
+import torch
 from diffusers.models.autoencoders.autoencoder_kl_wan import AutoencoderKLWan
 from diffusers.models.transformers.transformer_cosmos3 import Cosmos3OmniTransformer
-from ignition.components.capacity import batch_capacities, prefill_capacities, request_capacity
-from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from ignition.components.capacity import (
+    batch_capacities,
+    prefill_capacities,
+    request_capacity,
+)
+from ignition.components.completion import VECTOR_TOKENS_FIELD, CompletionOutputs
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
+from ignition.parameters import ParameterContext
 from ignition.preparation import contract as contract_lib
 from ignition.preparation import runtime_core_pb2 as pb
 from ignition.preparation.bootstrap import BasePreparationConfig
@@ -51,8 +58,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession
 from safetensors import safe_open
 from tokenizers import Tokenizer
-import torch
-import torch.nn as nn
+from torch import nn
 
 from hyperflare_diffusion_recipes.components.mxfp8 import (
     MXFP8Linear,
@@ -347,7 +353,8 @@ def load_cosmos3_transformer_streaming(
 
     for shard_path in shards:
         with safe_open(str(shard_path), framework="pt", device="cpu") as reader:
-            for key in reader.keys():
+            tensor_names = reader.keys()
+            for key in tensor_names:
                 if _is_unused_cosmos3_key(key):
                     continue
                 if "." in key:
@@ -644,6 +651,22 @@ def _resolve_active_diffusion_rows(
     return state_rows, safe_state_rows, active.to(torch.int32)
 
 
+def _diffusion_state_layout(
+    params: Cosmos3T2IParameters, cfg: Any, max_patch_tokens: int, dtype: torch.dtype
+) -> DiffusionStateLayout:
+    """Keep either spliced token IDs or all layers of prefix KV in each fixed image slot."""
+    recompute = params.diffusion_prefix == "recompute"
+    prompt_shape = (params.max_text_tokens,)
+    if not recompute:
+        prompt_shape += (cfg.num_hidden_layers, 2, cfg.num_key_value_heads, cfg.head_dim)
+    return DiffusionStateLayout.from_diffusion_specs(
+        prompt_shape=prompt_shape,
+        latent_shape=(max_patch_tokens, cfg.patch_latent_dim),
+        prompt_dtype=torch.int32 if recompute else dtype,
+        latent_dtype=torch.float32,
+    )
+
+
 class _OmniDiffusionEncodeForward(nn.Module):
     """CUDA-graph-capturable `DIFFUSION_ENCODE` callable with in-graph prompt splicing."""
 
@@ -653,15 +676,16 @@ class _OmniDiffusionEncodeForward(nn.Module):
         buffers: _OmniDiffusionBuffers,
         *,
         token_capacity: int,
-        max_text_tokens: int,
-        prompt_dtype: torch.dtype,
+        recompute_prefix: bool,
     ) -> None:
         super().__init__()
         self.encoder = encoder
         self.diff_buffers = buffers
         self.token_capacity = int(token_capacity)
-        self.max_text_tokens = int(max_text_tokens)
-        self.prompt_dtype = prompt_dtype
+        self.recompute_prefix = recompute_prefix
+        prompt = buffers.arena.layout.region("prompt_embeds")
+        self.max_text_tokens = prompt.shape[0]
+        self.prompt_dtype = prompt.dtype
         device = buffers.frame_index.device
         self.register_buffer("row_indices", torch.arange(1, dtype=torch.int64, device=device), persistent=False)
         self.register_buffer(
@@ -682,10 +706,13 @@ class _OmniDiffusionEncodeForward(nn.Module):
         valid_tokens = self.token_positions < raw_length
         input_ids = torch.where(valid_tokens, raw_ids, self.zero_token).unsqueeze(0)
 
-        encoded = self.encoder(input_ids, text_length=raw_length).to(dtype=self.prompt_dtype)
-        effective_length = self.encoder.effective_text_length(
-            raw_length, token_capacity=self.token_capacity
-        ).reshape(1, 1)
+        if self.recompute_prefix:
+            encoded, effective_length = self.encoder.splice_input_ids(input_ids, raw_length)
+        else:
+            encoded = self.encoder(input_ids, text_length=raw_length)
+            effective_length = self.encoder.effective_text_length(raw_length, token_capacity=self.token_capacity)
+        encoded = encoded.to(dtype=self.prompt_dtype)
+        effective_length = effective_length.reshape(1, 1)
 
         if encoded.shape[1] < self.max_text_tokens:
             pad_len = self.max_text_tokens - encoded.shape[1]
@@ -728,15 +755,15 @@ class _OmniDiffusionDenoiseForward(nn.Module):
         *,
         patch_tokens: int,
         patch_dim: int,
-        prompt_dtype: torch.dtype,
+        prefix_encoder: Cosmos3TextPrefixEncoder | None,
     ) -> None:
         super().__init__()
         self.denoiser = denoiser
         self.diff_buffers = buffers
         self.patch_tokens = int(patch_tokens)
         self.patch_dim = int(patch_dim)
-        self.prompt_shape = buffers.arena.layout.region("prompt_embeds").shape
-        self.prompt_dtype = prompt_dtype
+        self.prefix_encoder = prefix_encoder
+        self.prompt = buffers.arena.layout.region("prompt_embeds")
         device = buffers.frame_index.device
         self.noise = PhiloxGaussianNoise((1, self.patch_tokens, self.patch_dim), dtype=torch.float32).to(device)
         self.register_buffer("row_indices", torch.arange(1, dtype=torch.int64, device=device), persistent=False)
@@ -750,11 +777,13 @@ class _OmniDiffusionDenoiseForward(nn.Module):
             self.diff_buffers, batch_capacity=1, row_indices=self.row_indices
         )
 
-        prompt_embeds = torch.empty((1, *self.prompt_shape), dtype=self.prompt_dtype, device=device)
+        conditioning = torch.empty((1, *self.prompt.shape), dtype=self.prompt.dtype, device=device)
         text_length = torch.empty((1, 1), dtype=torch.int32, device=device)
         stored_latents = torch.empty((1, self.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
-        self.diff_buffers.arena.gather_region("prompt_embeds", safe_state_rows, prompt_embeds)
+        self.diff_buffers.arena.gather_region("prompt_embeds", safe_state_rows, conditioning)
         self.diff_buffers.arena.gather_region("text_length", safe_state_rows, text_length)
+        if self.prefix_encoder is not None:
+            conditioning = self.prefix_encoder(conditioning, text_length=text_length.reshape(1))
         self.diff_buffers.arena.gather_region("latents", safe_state_rows, stored_latents)
 
         step_index = self.diff_buffers.diffusion_step_index[:1]
@@ -764,7 +793,7 @@ class _OmniDiffusionDenoiseForward(nn.Module):
 
         next_latents = self.denoiser(
             current_latents,
-            prompt_embeds,
+            conditioning,
             step_index,
             text_length=text_length.reshape(1),
             image_width=self.diff_buffers.image_width[:1],
@@ -887,30 +916,30 @@ def _cosmos3_omni_frontend_contract(
 ) -> dict[str, Any]:
     """Qwen3-VL chat and tagged-JSON tool-calling `FrontendContract` with optional Qwen vision."""
     vision_enabled = image_token_id is not None
-    return dict(
-        tools=dict(
-            kind=pb.TAGGED_JSON,
-            wrapping_newlines=0,
-            tag_separator="",
-            open="<tool_call>",
-            close="</tool_call>",
-        ),
-        reasoning=None,
-        image_preparation=pb.QWEN_IMAGE_PREPARATION if vision_enabled else None,
-        image_layout=pb.QWEN_IMAGE_LAYOUT if vision_enabled else None,
-        position_dimensions=3 if vision_enabled else 0,
-        rejected_tokens=[],
-        assistant_marker="<|im_start|>assistant\n",
-        message_end_markers=["<|im_end|>"],
-        prefix_boundary=contract_lib.prefix_boundary(
+    return {
+        "tools": {
+            "kind": pb.TAGGED_JSON,
+            "wrapping_newlines": 0,
+            "tag_separator": "",
+            "open": "<tool_call>",
+            "close": "</tool_call>",
+        },
+        "reasoning": None,
+        "image_preparation": pb.QWEN_IMAGE_PREPARATION if vision_enabled else None,
+        "image_layout": pb.QWEN_IMAGE_LAYOUT if vision_enabled else None,
+        "position_dimensions": 3 if vision_enabled else 0,
+        "rejected_tokens": [],
+        "assistant_marker": "<|im_start|>assistant\n",
+        "message_end_markers": ["<|im_end|>"],
+        "prefix_boundary": contract_lib.prefix_boundary(
             ["system", "developer"],
             append_role="user",
             minimum_messages=0,
             required_start="<|im_start|>system\n",
             required_marker="<|im_end|>",
         ),
-        image_tokens=dict(feature_token=int(image_token_id), span=None) if vision_enabled else None,
-    )
+        "image_tokens": {"feature_token": int(image_token_id), "span": None} if vision_enabled else None,
+    }
 
 
 def _cosmos3_omni_identity(
@@ -922,6 +951,8 @@ def _cosmos3_omni_identity(
     context: int,
     prefill_chunk: int,
     max_text_tokens: int,
+    diffusion_prefix: str,
+    vae_tile_size: int,
 ) -> str:
     payload = json.dumps(
         {
@@ -940,6 +971,8 @@ def _cosmos3_omni_identity(
             "max_text_tokens": int(max_text_tokens),
             "page_tokens": PAGE_TOKENS,
             "contract": "cosmos3-omni.v1",
+            **({"diffusion_prefix": diffusion_prefix} if diffusion_prefix != "cached" else {}),
+            **({"vae_tile_size": vae_tile_size} if vae_tile_size else {}),
         },
         sort_keys=True,
     )
@@ -978,6 +1011,9 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, Cosmos3T2IParameters):
             raise TypeError("Cosmos3-Super-Text2Image-4Step PreparationConfig requires Cosmos3T2IParameters")
+        self.parameters.validate_fields(
+            ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=self.parameters)
+        )
         if type(self.context) is not int or self.context < PAGE_TOKENS or self.context % PAGE_TOKENS != 0:
             raise ValueError(f"Cosmos3 context must be a positive multiple of {PAGE_TOKENS}, got {self.context}")
         if self.prefill_chunk_size < PAGE_TOKENS or self.prefill_chunk_size % PAGE_TOKENS != 0:
@@ -1114,15 +1150,8 @@ def prepare_from_modules(
     completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + 1), device=torch_device)
 
     # 2. Allocate fixed-size diffusion slot arena and dedicated diffusion input buffers.
-    prompt_shape = (max_text_tokens, num_layers, 2, num_kv_heads, head_dim)
-    diff_layout = DiffusionStateLayout.from_diffusion_specs(
-        prompt_shape=prompt_shape,
-        latent_shape=(max_patch_tokens, patch_dim),
-        prompt_dtype=config.dtype,
-        latent_dtype=torch.float32,
-    )
-    # Allocate diffusion_state_pool in fixed storage (storage=None) rather than dynamic STATE_ROWS
-    # so text continuation snapshots stay compact and independent of 128 MiB diffusion slots.
+    diff_layout = _diffusion_state_layout(params, cfg, max_patch_tokens, config.dtype)
+    # The image pool is fixed storage, independent of dynamic text continuation rows.
     diff_arena = DiffusionStateArena.allocate(diff_layout, 1 + slots, torch_device, storage=None)
     diff_buffers = _OmniDiffusionBuffers(
         frame_index=frame,
@@ -1158,6 +1187,8 @@ def prepare_from_modules(
         context=config.context,
         prefill_chunk=config.prefill_chunk_size,
         max_text_tokens=max_text_tokens,
+        diffusion_prefix=params.diffusion_prefix,
+        vae_tile_size=params.vae_tile_size,
     )
     session = RecordedPreparationSession(
         compile_workers=config.compile_workers,
@@ -1312,6 +1343,11 @@ def prepare_from_modules(
         suffix_ids=suffix_ids,
     ).to(torch_device).eval()
 
+    # Stored IDs already include the system prefix and suffix. Reuse the transformer without splicing twice.
+    prefix_encoder = None
+    if params.diffusion_prefix == "recompute":
+        prefix_encoder = Cosmos3TextPrefixEncoder(transformer, max_text_tokens=max_text_tokens).to(torch_device).eval()
+
     denoise_modules: dict[int, Cosmos3DistilledDenoiser] = {
         patch_tokens: Cosmos3DistilledDenoiser(
             transformer,
@@ -1331,6 +1367,7 @@ def prepare_from_modules(
             height=spec.height,
             latent_patch_size=latent_patch_size,
             squeeze_batch=False,
+            tile_size=params.vae_tile_size,
         ).to(torch_device).eval()
         for spec in resolutions
     }
@@ -1343,8 +1380,7 @@ def prepare_from_modules(
             encode_stage,
             diff_buffers,
             token_capacity=bucket,
-            max_text_tokens=max_text_tokens,
-            prompt_dtype=config.dtype,
+            recompute_prefix=prefix_encoder is not None,
         )
         signatures[name] = GraphSignature(
             kind="diffusion_encode",
@@ -1362,7 +1398,7 @@ def prepare_from_modules(
             diff_buffers,
             patch_tokens=patch_tokens,
             patch_dim=patch_dim,
-            prompt_dtype=config.dtype,
+            prefix_encoder=prefix_encoder,
         )
         signatures[name] = GraphSignature(
             kind="diffusion_denoise",
@@ -1559,14 +1595,14 @@ def prepare_from_modules(
     )
 
     all_regions = [
-        dict(kind=pb.CONTINUATION_STATE, storage=text_continuation, tokens_per_record=1, window_tokens=0),
+        {"kind": pb.CONTINUATION_STATE, "storage": text_continuation, "tokens_per_record": 1, "window_tokens": 0},
         *kv_regions,
     ]
     model_contract = contract_lib.model_contract(
         vocabulary=vocab_size,
         input_vocabulary=vocab_size,
         page_tokens=PAGE_TOKENS,
-        page_tables=[dict(buffer="page_tables", page_offset=0)],
+        page_tables=[{"buffer": "page_tables", "page_offset": 0}],
         codec_layout=contract_lib.codec_layout(
             text_pool,
             kv_regions,
@@ -1584,60 +1620,68 @@ def prepare_from_modules(
     )
 
     decode_weight_bytes = _estimate_decode_weight_bytes(transformer)
-    server_config: dict[str, Any] = dict(
-        identity=identity,
-        model_id=model_id,
-        max_active=config.max_active,
-        max_sequence_tokens=config.context,
-        prefill_chunk_size=config.prefill_chunk_size,
-        pages=pages,
-        page_tokens=PAGE_TOKENS,
-        state_rows=state_rows,
-        snapshots=snapshots,
-        max_new_tokens=config.context,
-        sampling_defaults=RECIPE.sampling_defaults.as_dict(),
-        frontend=frontend,
-        assets=assets,
-        model_contract=model_contract,
-        decode_weight_bytes=decode_weight_bytes,
-    )
+    server_config: dict[str, Any] = {
+        "identity": identity,
+        "model_id": model_id,
+        "max_active": config.max_active,
+        "max_sequence_tokens": config.context,
+        "prefill_chunk_size": config.prefill_chunk_size,
+        "pages": pages,
+        "page_tokens": PAGE_TOKENS,
+        "state_rows": state_rows,
+        "snapshots": snapshots,
+        "max_new_tokens": config.context,
+        "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
+        "frontend": frontend,
+        "assets": assets,
+        "model_contract": model_contract,
+        "decode_weight_bytes": decode_weight_bytes,
+    }
     if served_model_name:
         server_config["served_names"] = [served_model_name]
 
     free_bytes, total_bytes = torch.cuda.mem_get_info(torch_device)
-    weights_bytes = _module_tensor_bytes(transformer) + _module_tensor_bytes(vae)
-    memory_report = dict(
-        rank=0,
-        world_size=1,
-        device=config.device,
-        weights_bytes=weights_bytes,
-        decode_weight_bytes=decode_weight_bytes,
-        mapped_host_bytes=0,
-        offloaded_bytes=0,
-        continuation_bytes=text_pool.backing.nbytes,
-        state_rows=state_rows,
-        preparation_state_rows=int(text_pool.memory_capacity[0].item()),
-        preparation_state_bytes=int(text_pool.memory_capacity[0].item()) * text_layout.row_bytes,
-        diffusion_state_rows=1 + slots,
-        diffusion_state_row_bytes=diff_layout.row_bytes,
-        diffusion_state_bytes=diff_arena.backing.nbytes,
-        pages=pages,
-        page_bytes=kv_page_bytes,
-        page_tokens=PAGE_TOKENS,
-        kv_bytes=pages * kv_page_bytes,
-        completion_output_bytes=completion.nbytes,
-        operator_scratch_bytes=arena.nbytes + (0 if workspace_pool is None else workspace_pool.nbytes),
-        graphs=len(graphs),
-        prefill_capacities=prefill_sizes,
-        diffusion_text_buckets=resolved_diff_buckets,
-        free_device_bytes=free_bytes,
-        total_device_bytes=total_bytes,
-        headroom_bytes=config.headroom_bytes,
-        tuning=tuning,
-        compiled_decoder=False,
-        resolutions=[spec.label for spec in resolutions],
-        steps=FIXED_DISTILLED_STEPS,
-    )
+    transformer_bytes = _module_tensor_bytes(transformer)
+    vae_bytes = _module_tensor_bytes(vae)
+    backed_rows = int(text_pool.memory_capacity[0].item())
+    memory_report = {
+        "rank": 0,
+        "world_size": 1,
+        "device": config.device,
+        "weights_bytes": transformer_bytes + vae_bytes,
+        "transformer_bytes": transformer_bytes,
+        "vae_bytes": vae_bytes,
+        "decode_weight_bytes": decode_weight_bytes,
+        "mapped_host_bytes": 0,
+        "offloaded_bytes": 0,
+        "continuation_bytes": text_pool.backing.nbytes,
+        "state_rows": state_rows,
+        "preparation_state_rows": backed_rows,
+        "preparation_state_bytes": backed_rows * text_layout.row_bytes,
+        "diffusion_state_rows": 1 + slots,
+        "diffusion_state_row_bytes": diff_layout.row_bytes,
+        "diffusion_state_bytes": diff_arena.backing.nbytes,
+        "diffusion_prefix": params.diffusion_prefix,
+        "diffusion_prompt_bytes_per_row": diff_layout.region("prompt_embeds").nbytes,
+        "diffusion_rgb_bytes": sum(buf.nbytes for buf in diff_buffers.rgb_outputs.values()),
+        "vae_tile_size": params.vae_tile_size,
+        "pages": pages,
+        "page_bytes": kv_page_bytes,
+        "page_tokens": PAGE_TOKENS,
+        "kv_bytes": pages * kv_page_bytes,
+        "completion_output_bytes": completion.nbytes,
+        "operator_scratch_bytes": arena.nbytes + (0 if workspace_pool is None else workspace_pool.nbytes),
+        "graphs": len(graphs),
+        "prefill_capacities": prefill_sizes,
+        "diffusion_text_buckets": resolved_diff_buckets,
+        "free_device_bytes": free_bytes,
+        "total_device_bytes": total_bytes,
+        "headroom_bytes": config.headroom_bytes,
+        "tuning": tuning,
+        "compiled_decoder": False,
+        "resolutions": [spec.label for spec in resolutions],
+        "steps": FIXED_DISTILLED_STEPS,
+    }
 
     zero_tensors: list[torch.Tensor] = [
         arena.tensor,

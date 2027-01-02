@@ -5,6 +5,10 @@
 
 Imports no GPU, PyTorch, or Diffusers modules so CLI help, resolution, and
 memory planning run offline without a CUDA runtime.
+
+The omni transformer and Wan decoder stay resident across all stages. The
+MXFP8 estimate for the transformer linears alone is about 60 GiB. Neither
+prefix recomputation nor VAE tiling makes this an 8 GiB checkpoint.
 """
 
 from __future__ import annotations
@@ -12,9 +16,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
+from ignition.components.capacity import request_capacity
+from ignition.declaration import (
+    Checkpoint,
+    RankCosts,
+    RankUsage,
+    Recipe,
+    SamplingDefaults,
+)
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, param
+from ignition.parameters import (
+    ParameterContext,
+    ParameterScope,
+    RecipeParameters,
+    param,
+)
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
@@ -22,6 +38,7 @@ from hyperflare_diffusion_recipes.parameters import (
     STATE_ROW_ALIGNMENT,
     DiffusionResolutionsParameters,
     align_up,
+    estimate_diffusion_state_row_bytes,
 )
 
 DEFAULT_RESOLUTIONS = "1024x1024,1280x768,768x1280,768x768"
@@ -49,6 +66,7 @@ MAX_TEXT_TOKENS = 1024
 TEXT_TOKEN_MULTIPLE = 32
 DEFAULT_QUANTIZATION = "mxfp8"
 QUANTIZATION_CHOICES: tuple[str, ...] = ("mxfp8", "bf16")
+DIFFUSION_PREFIX_CHOICES = ("cached", "recompute")
 
 SYSTEM_PROMPT_IMAGE = "You are a helpful assistant who will generate images from a give prompt."
 
@@ -98,18 +116,16 @@ def _estimate_text_state_row_bytes(
 
 _DEFAULT_PAGE_BYTES = _estimate_text_page_bytes()
 _DEFAULT_TEXT_STATE_ROW_BYTES = _estimate_text_state_row_bytes()
+_DEFAULT_CANVASES = DiffusionResolutionsParameters(
+    catalog=DEFAULT_RESOLUTIONS, spatial_multiple=CANVAS_MULTIPLE, min_side=256, max_side=1536,
+)
 
 
 @dataclass(frozen=True)
 class Cosmos3T2IParameters(RecipeParameters):
     """Preparation parameters for single-GPU Cosmos3-Super-Text2Image-4Step omni serving."""
 
-    resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
-        catalog=DEFAULT_RESOLUTIONS,
-        spatial_multiple=CANVAS_MULTIPLE,
-        min_side=256,
-        max_side=1536,
-    )
+    resolutions: DiffusionResolutionsParameters = _DEFAULT_CANVASES
     steps: int = param(
         FIXED_DISTILLED_STEPS,
         cli=False,
@@ -147,6 +163,30 @@ class Cosmos3T2IParameters(RecipeParameters):
         help="transformer layer linear weight format: mxfp8 (default) or bf16",
         status_label=lambda v: f"quantization {v}",
     )
+    diffusion_prefix: str = param(
+        "cached",
+        flag="--diffusion-prefix",
+        group="diffusion options",
+        choices=DIFFUSION_PREFIX_CHOICES,
+        manifest_key="diffusion_prefix",
+        dict_key="diffusion_prefix",
+        scope=ParameterScope.COMBINE,
+        help="cache prefix KV (cached) or store token IDs and rerun the text encoder at each step (recompute)",
+    )
+    vae_tile_size: int = param(
+        0,
+        flag="--vae-tile-size",
+        group="diffusion options",
+        metavar="PIXELS",
+        value_type=int,
+        min_value=0,
+        max_value=1536,
+        multiple_of=256,
+        manifest_key="vae_tile_size",
+        dict_key="vae_tile_size",
+        scope=ParameterScope.COMBINE,
+        help="Wan decode tile side in pixels with one-quarter overlap (0: full frame); tiling can change pixels",
+    )
     prompt_encoder: str = param(
         PROMPT_ENCODER_JINJA,
         cli=False,
@@ -154,6 +194,28 @@ class Cosmos3T2IParameters(RecipeParameters):
         dict_key="prompt_encoder",
         scope=ParameterScope.COMBINE,
     )
+
+    def diffusion_state_bytes(self) -> int:
+        """Size the fixed image pool, including the null row and padded request slots."""
+        patch_stride = VAE_SPATIAL_COMPRESSION * LATENT_PATCH_SIZE
+        patches = max(r.area for r in self.resolutions.parsed()) // patch_stride**2
+        recompute = self.diffusion_prefix == "recompute"
+        row_bytes = estimate_diffusion_state_row_bytes(
+            prompt_shape=(self.max_text_tokens,) if recompute else (
+                self.max_text_tokens, NUM_HIDDEN_LAYERS, 2, NUM_KV_HEADS, HEAD_DIM
+            ),
+            prompt_dtype="int32" if recompute else "bfloat16",
+            latent_shape=(patches, PATCH_LATENT_DIM),
+        )
+        return (1 + request_capacity(self.max_concurrency)) * row_bytes
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        """Replace the default image pool in the resident estimate, not the paged text row cost."""
+        base = super().adjust_weights_bytes(weights_bytes, context)
+        if self.quantization == "bf16":
+            # Budget the full checkpoint for BF16 rather than crediting MXFP8 compression.
+            return context.checkpoint.stored_bytes + self.diffusion_state_bytes()
+        return base - _DEFAULT_DIFFUSION_STATE_BYTES + self.diffusion_state_bytes()
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -187,7 +249,8 @@ def prepare(
     ranks=None,
 ):
     """Prepare captured autoregressive text and diffusion image graphs for Cosmos3-Super-Text2Image-4Step."""
-    from .bootstrap import PreparationConfig, prepare as prepare_model
+    from .bootstrap import PreparationConfig
+    from .bootstrap import prepare as prepare_model
 
     if plan.world_size != 1 or ranks is not None:
         raise ValueError("Cosmos3-Super-Text2Image-4Step preparation supports one local GPU")
@@ -245,3 +308,4 @@ RECIPE = Recipe(
         }
     ),
 )
+_DEFAULT_DIFFUSION_STATE_BYTES = RECIPE.parameters.diffusion_state_bytes()
