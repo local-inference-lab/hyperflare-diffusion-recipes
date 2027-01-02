@@ -431,9 +431,11 @@ def test_recipe_declaration_parameters_and_planning():
     ]
     assert all(r.width % CANVAS_MULTIPLE == 0 and r.height % CANVAS_MULTIPLE == 0 for r in parsed_res)
 
-    # State row budget: 128 MiB prefix KV cache + 1 MiB latents + aligned scalars.
+    # State row budget: 6.25 GiB unified prefix KV cache (12,800 tokens x 32 layers) + latents + scalars.
     row_bytes = RECIPE.ranks[1].state_row_bytes
-    assert (128 << 20) < row_bytes < (130 << 20)
+    assert (6 << 30) < row_bytes < (7 << 30)
+    assert RECIPE.max_images == 3
+    assert RECIPE.context == 4096
 
     # Reject non-32-aligned resolutions and invalid prompt_encoder.
     bad_res = QwenImage21Parameters(
@@ -721,10 +723,10 @@ def test_stages_match_upstream_qwen_image_21_pipeline_with_kv_cache(
 
         # Direct decode of identical ref_latents checks decoder parity independent of denoiser BF16 rounding.
         ours_decoded_from_ref = decoder(ref_latents.float()).cpu().numpy()
-        assert ours_decoded_from_ref.shape == (height, width, 3)
+        assert ours_decoded_from_ref.shape == (height, width, decoder.output_channels)
         assert ours_decoded_from_ref.dtype == np.uint8
         dec_diff = int(
-            np.abs(ours_decoded_from_ref.astype(np.int16) - ref_rgb_u8.astype(np.int16)).max()
+            np.abs(ours_decoded_from_ref[:, :, :3].astype(np.int16) - ref_rgb_u8.astype(np.int16)).max()
         )
         assert dec_diff <= (0 if dtype == torch.float32 else 1), (
             f"VAE decode RGB diff ({dtype}): {dec_diff}"
@@ -732,7 +734,7 @@ def test_stages_match_upstream_qwen_image_21_pipeline_with_kv_cache(
 
         # End-to-end RGB check from our denoised latents (FP32 allows 1 LSB at rounding boundaries).
         ours_e2e_rgb = decoder(latents_ours).cpu().numpy()
-        e2e_diff = int(np.abs(ours_e2e_rgb.astype(np.int16) - ref_rgb_u8.astype(np.int16)).max())
+        e2e_diff = int(np.abs(ours_e2e_rgb[:, :, :3].astype(np.int16) - ref_rgb_u8.astype(np.int16)).max())
         assert e2e_diff <= (1 if dtype == torch.float32 else 5), (
             f"end-to-end RGB diff ({dtype}, dynamic_shift={use_dynamic_shift}): {e2e_diff}"
         )
@@ -1463,3 +1465,316 @@ def test_qwen_image_21_decoder_rgba_channel_selection():
 
     with pytest.raises(ValueError, match="requires 4 VAE output channels"):
         QwenImage21Decoder(vae3, width=32, height=16, squeeze_batch=True, rgba=True)
+
+
+def test_qwen_image_21_chat_template_renders_t2i_and_multiref_edit():
+    import jinja2
+
+    template = jinja2.Template(QWEN_IMAGE_21_CHAT_TEMPLATE)
+    t2i = template.render(messages=[{"role": "user", "content": "a red fox"}], add_generation_prompt=True)
+    assert t2i == (
+        f"<|im_start|>system\n{QWEN_IMAGE_21_SYSTEM_PROMPT}<|im_end|>\n"
+        "<|im_start|>user\na red fox<|im_end|>\n<|im_start|>assistant\n"
+    )
+    edit1 = template.render(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "x"}},
+                    {"type": "text", "text": "make blue"},
+                ],
+            }
+        ],
+        add_generation_prompt=True,
+    )
+    assert "<image1><|vision_start|><|image_pad|><|vision_end|>make blue<|im_end|>" in edit1
+    edit2 = template.render(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "a"}},
+                    {"type": "image_url", "image_url": {"url": "b"}},
+                    {"type": "text", "text": "combine them"},
+                ],
+            }
+        ],
+        add_generation_prompt=True,
+    )
+    assert (
+        "<image1><|vision_start|><|image_pad|><|vision_end|> "
+        "<image2><|vision_start|><|image_pad|><|vision_end|>combine them"
+    ) in edit2
+
+
+@pytest.mark.parametrize("num_refs", [1, 2])
+def test_qwen_image_21_edit_prefix_and_denoiser_match_upstream_transformer(num_refs: int):
+    """Verify multi-ref 4x expansion, max(H, W) RoPE cursor, block-causal KV, and [target, prefix] attention."""
+    torch.manual_seed(11)
+    text_encoder = Qwen3VLForConditionalGeneration(
+        Qwen3VLConfig(
+            text_config={
+                "vocab_size": 64,
+                "hidden_size": 24,
+                "intermediate_size": 48,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 6,
+                "max_position_embeddings": 256,
+                "rope_scaling": {"rope_type": "default", "mrope_section": [1, 1, 1]},
+            },
+            vision_config={
+                "depth": 2,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_heads": 2,
+                "in_channels": 3,
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "spatial_merge_size": 2,
+                "out_hidden_size": 24,
+                "num_position_embeddings": 16,
+                "deepstack_visual_indexes": [0],
+            },
+            image_token_id=4,
+            video_token_id=5,
+        )
+    ).eval()
+    transformer = QwenImage21Transformer2DModel(
+        patch_size=1,
+        in_channels=4,
+        out_channels=4,
+        num_layers=2,
+        attention_head_dim=8,
+        num_attention_heads=2,
+        context_in_dim=24,
+        mlp_ratio=2,
+        axes_dims_rope=(2, 4, 2),
+        causal_condition=True,
+    ).eval()
+
+    # Build a synthetic sequence with 14 system tokens + 1 or 2 refs (each 2x2=4 latent tokens = 1 ViT token) + text.
+    drop_idx = 14
+    max_vit_tokens = 2
+    max_ref_tokens = 8
+    dit_prefix_cap = 64
+    max_vlm_tokens = 32
+    sys_ids = [2, 5, 8, 9, 10, 11, 12, 13, 3, 1, 2, 6, 1, 1]  # 14 tokens.
+    user_ids = [4, 4, 14, 4, 4, 15, 3] if num_refs == 2 else [4, 4, 14, 15, 3]
+    raw_len_val = len(sys_ids) + len(user_ids)
+    raw_ids = torch.zeros((max_vlm_tokens,), dtype=torch.long)
+    raw_ids[:raw_len_val] = torch.tensor(sys_ids + user_ids, dtype=torch.long)
+    raw_vis_idx = torch.full((max_vlm_tokens,), -1, dtype=torch.int32)
+    raw_vis_idx[drop_idx : drop_idx + 2] = torch.tensor([0, 1], dtype=torch.int32)
+    if num_refs == 2:
+        raw_vis_idx[drop_idx + 3 : drop_idx + 5] = torch.tensor([2, 3], dtype=torch.int32)
+
+    vit_features = torch.randn((3, max_vit_tokens, 2 * 24))
+    vit_grid = torch.zeros((3, 2), dtype=torch.int32)
+    vit_grid[:num_refs] = torch.tensor([1, 1], dtype=torch.int32)
+    vae_latents = torch.randn((3, max_ref_tokens, 4))
+    vae_grid = torch.zeros((3, 2), dtype=torch.int32)
+    vae_grid[:num_refs] = torch.tensor([2, 2], dtype=torch.int32)
+    raw_features = torch.zeros((3,), dtype=torch.int32)
+    raw_features[:num_refs] = 2
+
+    prefix_encoder = QwenImage21PrefixEncoder(
+        text_encoder,
+        transformer,
+        drop_idx=drop_idx,
+        max_prefix_tokens=dit_prefix_cap,
+        max_images=3,
+        max_vit_tokens=max_vit_tokens,
+        image_token_id=4,
+        num_deepstack=1,
+    ).eval()
+    prefix_kv, eff_len, target_frame_pos = prefix_encoder.encode_edit_prefix(
+        raw_ids,
+        torch.tensor([raw_len_val], dtype=torch.int32),
+        raw_vis_idx,
+        torch.tensor([num_refs], dtype=torch.int32),
+        vit_features,
+        vit_grid,
+        vae_latents,
+        vae_grid,
+        raw_features,
+        max_vlm_tokens=max_vlm_tokens,
+        dit_prefix_cap=dit_prefix_cap,
+    )
+    # 1 ref: 4 image + 3 text = 7; 2 refs: 4 + 1 + 4 + 2 = 11.
+    expected_prefix = 7 if num_refs == 1 else 11
+    assert int(eff_len.item()) == expected_prefix
+    # Text advances by 1 per token; each 2x2 image block advances frame cursor by max(2, 2) = 2.
+    expected_target_pos = (3 + 2) if num_refs == 1 else (3 + 4)
+    assert int(target_frame_pos.item()) == expected_target_pos
+
+    # Run reference QwenImage21Transformer2DModel directly on the same compacted VLM embeddings.
+    vlm_compacted = [4, 14, 15, 3] if num_refs == 1 else [4, 14, 4, 15, 3]
+    vlm_full = torch.tensor([sys_ids + vlm_compacted], dtype=torch.long)
+    pos_1d = torch.arange(vlm_full.shape[1], dtype=torch.long)
+    vlm_hidden = prefix_encoder._run_qwen3vl_multimodal(
+        vlm_full[0],
+        torch.tensor([vlm_full.shape[1]], dtype=torch.int32),
+        pos_1d.unsqueeze(0).expand(3, -1).contiguous(),
+        torch.tensor(
+            [-1] * drop_idx
+            + ([0, -1, -1, -1] if num_refs == 1 else [0, -1, max_vit_tokens, -1, -1]),
+            dtype=torch.int64,
+        ),
+        vit_features.reshape(3 * max_vit_tokens, 2 * 24),
+    )[:, drop_idx:]
+
+    target_latents = torch.randn((1, 4, 4))
+    ref_cat = torch.cat([vae_latents[i : i + 1, :4] for i in range(num_refs)], dim=1)
+    joint_latents = torch.cat((ref_cat, target_latents), dim=1)
+    img_mask = torch.tensor(
+        [[True, False, False, False, True] if num_refs == 1 else [True, False, True, False, False, True]],
+        dtype=torch.bool,
+    )
+    img_shapes = [[*([(1, 2, 2)] * num_refs), (1, 2, 2)]]
+
+    denoiser = QwenImage21Denoiser(
+        transformer,
+        width=32,
+        height=32,
+        max_text_tokens=max_vlm_tokens,
+        max_prefix_tokens=dit_prefix_cap,
+        drop_idx=drop_idx,
+        num_steps=4,
+    ).eval()
+    t_val = denoiser.schedule.timestep_at(0)
+    with torch.no_grad():
+        ref_out = transformer(
+            hidden_states=joint_latents,
+            encoder_hidden_states=vlm_hidden,
+            timestep=t_val.expand(1) / 1000.0,
+            img_shapes=img_shapes,
+            img_mask=img_mask,
+            return_dict=False,
+        )[0][:, -4:]
+        ours_out = denoiser.predict_velocity(
+            target_latents,
+            prefix_kv,
+            0,
+            effective_prefix_len=eff_len,
+            target_frame_pos=target_frame_pos,
+        )
+    torch.testing.assert_close(ours_out, ref_out, atol=1e-5, rtol=1e-5)
+
+
+def test_qwen_image_21_vision_encoder_and_state_offsets():
+    """Verify QwenImage21VisionEncoder appends opaque alpha for 4-ch VAE and validates sequential offsets."""
+    from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
+    from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionModel
+
+    from hyperflare_diffusion_recipes.recipes.qwen_image_21.model import (
+        PreparedQwenImage21VisionGeneration,
+        QwenImage21VisionEncoder,
+        QwenImage21VisionInputs,
+        QwenImage21VisionState,
+    )
+
+    torch.manual_seed(3)
+    visual = Qwen3VLVisionModel(
+        Qwen3VLVisionConfig(
+            depth=1,
+            hidden_size=16,
+            intermediate_size=32,
+            num_heads=2,
+            in_channels=3,
+            patch_size=16,
+            temporal_patch_size=2,
+            spatial_merge_size=2,
+            out_hidden_size=24,
+            num_position_embeddings=16,
+            deepstack_visual_indexes=[0],
+        )
+    ).eval()
+    vae = AutoencoderKLQwenImage21(
+        base_dim=8,
+        decoder_base_dim=8,
+        z_dim=4,
+        dim_mult=[1, 2, 2],
+        num_res_blocks=1,
+        attn_scales=[],
+        temperal_downsample=[False, True],
+        in_channels=4,
+        out_channels=4,
+        is_residual=True,
+        patch_size=None,
+        scale_factor_temporal=2,
+        scale_factor_spatial=16,
+        latents_mean=[0.0] * 4,
+        latents_std=[1.0] * 4,
+    ).eval()
+    enc = QwenImage21VisionEncoder(
+        visual,
+        vae,
+        patch_capacity=16,
+        condition_canvases=((32, 32),),
+        vit_patch_capacity=4,
+        max_ref_tokens=64,
+    ).eval()
+    inputs = QwenImage21VisionInputs.allocate("cpu", max_patches=16, pixel_width=1536)
+    state = QwenImage21VisionState.allocate(
+        feature_slots=1,
+        request_slots=2,
+        device="cpu",
+        max_images=2,
+        dtype=torch.float32,
+        max_vit_tokens=1,
+        packed_vit_width=2 * 24,
+        max_ref_tokens=64,
+        latent_channels=4,
+    )
+    completion = torch.zeros((1, 2, COMPLETION_RECORD_FIELDS), dtype=torch.int64)
+    prep = PreparedQwenImage21VisionGeneration(
+        enc,
+        inputs,
+        state,
+        completion_records=completion,
+        frame_index=torch.zeros((1,), dtype=torch.int32),
+        submission_sequence=torch.ones((1,), dtype=torch.int64),
+        slots=2,
+        features_per_request=4,
+    )
+
+    def fill_upload(slot: int, gen: int, offset: int) -> None:
+        inputs.vision_slot.fill_(slot)
+        inputs.vision_generation.fill_(gen)
+        inputs.vision_num_patches.fill_(4)
+        inputs.vision_cu_seqlens[0] = 0
+        inputs.vision_cu_seqlens[1] = 4
+        inputs.vision_feature_offset.fill_(offset)
+        inputs.vision_pixel_values.zero_()
+        inputs.vision_interpolation_indices.zero_()
+        inputs.vision_interpolation_weights.zero_()
+        inputs.vision_interpolation_weights[:4, 0] = 1.0
+        for idx in range(4):
+            inputs.vision_position_ids[idx, 0] = idx // 2
+            inputs.vision_position_ids[idx, 1] = idx % 2
+        state.feature_slot.fill_(0)
+
+    # First image accepted at offset 0.
+    fill_upload(0, 1, 0)
+    prep()
+    assert int(state.image_count[0].item()) == 1
+    assert int(state.count[0].item()) == 1
+    assert int(completion[0, 0, 5].item()) == STATUS_RUNNING
+
+    # Bad offset (2 instead of 1) rejected.
+    fill_upload(0, 1, 2)
+    prep()
+    assert int(state.image_count[0].item()) == 1
+    assert int(completion[0, 0, 5].item()) != STATUS_RUNNING
+
+    # Second image accepted at sequential offset 1.
+    fill_upload(0, 1, 1)
+    prep()
+    assert int(state.image_count[0].item()) == 2
+    assert int(state.count[0].item()) == 2
+    assert int(completion[0, 0, 5].item()) == STATUS_RUNNING
+    assert torch.isfinite(state.vae_latents[0, :2]).all()
+    assert torch.isfinite(state.vit_features[0, :2]).all()
