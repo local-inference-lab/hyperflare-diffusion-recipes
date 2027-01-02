@@ -210,6 +210,8 @@ def _split_adapter_tensor_key(raw_key: str) -> tuple[str, str]:
     patterns: tuple[tuple[str, str], ...] = (
         (r"\.lora_A(?:\.[^.]+)?\.weight$", "lora_a"),
         (r"\.lora_B(?:\.[^.]+)?\.weight$", "lora_b"),
+        (r"\.lora_A$", "lora_a"),
+        (r"\.lora_B$", "lora_b"),
         (r"\.lora_down(?:\.[^.]+)?\.weight$", "lora_a"),
         (r"\.lora_up(?:\.[^.]+)?\.weight$", "lora_b"),
         (r"\.lokr_w1$", "lokr_w1"),
@@ -430,6 +432,8 @@ def load_adapter_patches(safetensors_path: Path) -> list[AdapterPatch]:
             tensors[key] = handle.get_tensor(key)
     default_alpha: float | None = None
     raw_alpha = metadata.get("alpha")
+    if raw_alpha is None or not str(raw_alpha).strip():
+        raw_alpha = metadata.get("ss_network_alpha")
     if raw_alpha is not None and str(raw_alpha).strip():
         try:
             default_alpha = float(raw_alpha)
@@ -511,6 +515,164 @@ def _validate_device_weight_view(
     )
 
 
+def _normalize_target_key(
+    target_key: str,
+    *,
+    key_normalizer: Callable[[str], str] | None = None,
+) -> str:
+    clean = re.sub(r"\[(\d+)\]", r".\1", target_key)
+    if clean.endswith(".weight"):
+        clean = clean[: -len(".weight")]
+    if key_normalizer is not None:
+        normalized = key_normalizer(clean)
+        if normalized:
+            clean = re.sub(r"\[(\d+)\]", r".\1", normalized)
+            if clean.endswith(".weight"):
+                clean = clean[: -len(".weight")]
+    return clean
+
+
+def merge_split_qkv_lora_patches(
+    patches: Sequence[AdapterPatch],
+    base_views: Sequence[PreparedWeightViewSpec | Mapping[str, Any]],
+    *,
+    key_normalizer: Callable[[str], str] | None = None,
+) -> list[AdapterPatch]:
+    """Merge split `.q`/`.k`/`.v` LoRA patches into exact block-diagonal fused `.qkv` patches.
+
+    When a base core fuses `<prefix>.qkv` (shape `(3 * dim, in_dim)`) and lacks split
+    `<prefix>.{q,k,v}` views, any subset of split `.q`, `.k`, `.v` `LoraPatch` entries is
+    combined losslessly into a single `LoraPatch` targeting `<prefix>.qkv` with
+    `alpha_scale = 1.0`, `A = cat([A_b], dim=0)`, and block-diagonal `B` containing each
+    branch's `alpha_scale`-scaled `B_b` in its output slice.
+    """
+    view_shapes: dict[str, tuple[int, ...]] = {}
+    for raw_view in base_views:
+        view = _as_view_dict(raw_view)
+        raw_name = str(view["name"])
+        norm_name = re.sub(r"\[(\d+)\]", r".\1", raw_name)
+        for suffix in (
+            _MXFP8_VALUES_SUFFIX,
+            _MXFP8_SCALE_MMA_SUFFIX,
+            _MXFP8_FLASHINFER_VALUES_SUFFIX,
+            _MXFP8_FLASHINFER_SCALES_SUFFIX,
+        ):
+            if norm_name.endswith(suffix):
+                canon = _mxfp8_module_key_from_stem(norm_name[: -len(suffix)])
+                if suffix in (_MXFP8_VALUES_SUFFIX, _MXFP8_FLASHINFER_VALUES_SUFFIX):
+                    view_shapes[canon] = tuple(int(d) for d in view["shape"])
+                break
+        else:
+            if any(norm_name.endswith(aux) for aux in _MXFP8_AUX_SUFFIXES):
+                continue
+            view_shapes[_canonical_view_key(raw_name)] = tuple(int(d) for d in view["shape"])
+
+    split_groups: dict[str, dict[str, AdapterPatch]] = {}
+    fused_present: set[str] = set()
+    passthrough: list[tuple[int, AdapterPatch]] = []
+    group_first_idx: dict[str, int] = {}
+
+    for idx, patch in enumerate(patches):
+        norm_key = _normalize_target_key(patch.target_key, key_normalizer=key_normalizer)
+        if norm_key.endswith(".qkv"):
+            fused_present.add(norm_key[:-4])
+            passthrough.append((idx, patch))
+            continue
+        matched_part: str | None = None
+        for part in ("q", "k", "v"):
+            if norm_key.endswith(f".{part}"):
+                prefix = norm_key[: -(len(part) + 1)]
+                qkv_key = f"{prefix}.qkv"
+                if qkv_key in view_shapes and norm_key not in view_shapes:
+                    matched_part = part
+                    bucket = split_groups.setdefault(prefix, {})
+                    if part in bucket:
+                        raise UsageError(
+                            f"multiple adapter patches target split QKV branch {norm_key!r}"
+                        )
+                    bucket[part] = patch
+                    group_first_idx.setdefault(prefix, idx)
+                    break
+        if matched_part is None:
+            passthrough.append((idx, patch))
+
+    if not split_groups:
+        return list(patches)
+
+    merged_items: list[tuple[int, AdapterPatch]] = list(passthrough)
+    part_offsets = {"q": 0, "k": 1, "v": 2}
+    for prefix, parts in sorted(split_groups.items()):
+        if prefix in fused_present:
+            raise UsageError(
+                f"adapter provides both fused '{prefix}.qkv' and split {sorted(parts.keys())} patches"
+            )
+        qkv_key = f"{prefix}.qkv"
+        qkv_shape = view_shapes[qkv_key]
+        if len(qkv_shape) != 2 or qkv_shape[0] % 3 != 0:
+            raise UsageError(
+                f"cannot merge split QKV patches into base weight {qkv_key!r} with shape {qkv_shape}"
+            )
+        branch_out = qkv_shape[0] // 3
+        a_parts: list[torch.Tensor] = []
+        b_parts: list[tuple[int, torch.Tensor]] = []
+        in_features: int | None = None
+        total_rank = 0
+        for part in ("q", "k", "v"):
+            patch = parts.get(part)
+            if patch is None:
+                continue
+            if not isinstance(patch, LoraPatch):
+                raise UsageError(
+                    f"cannot merge non-LoRA split QKV patch {patch.target_key!r} into fused {qkv_key!r}"
+                )
+            if patch.lora_a.ndim != 2 or patch.lora_b.ndim != 2:
+                raise UsageError(
+                    f"split QKV LoRA {patch.target_key!r} must be 2D, got "
+                    f"A={tuple(patch.lora_a.shape)}, B={tuple(patch.lora_b.shape)}"
+                )
+            out_dim, rank = int(patch.lora_b.shape[0]), int(patch.lora_a.shape[0])
+            in_dim = int(patch.lora_a.shape[1])
+            if out_dim != branch_out:
+                raise UsageError(
+                    f"split QKV LoRA {patch.target_key!r} out_features={out_dim} does not match "
+                    f"{qkv_key!r} branch size {branch_out}"
+                )
+            if in_features is None:
+                in_features = in_dim
+            elif in_dim != in_features:
+                raise UsageError(
+                    f"split QKV LoRA {prefix} has mismatched in_features: {in_dim} vs {in_features}"
+                )
+            a_parts.append(patch.lora_a.to(dtype=torch.float32))
+            b_parts.append((part_offsets[part], patch.lora_b.to(dtype=torch.float32) * float(patch.alpha_scale)))
+            total_rank += rank
+
+        assert in_features is not None
+        a_merged = torch.cat(a_parts, dim=0)
+        b_merged = torch.zeros((qkv_shape[0], total_rank), dtype=torch.float32)
+        col = 0
+        for slot_idx, b_scaled in b_parts:
+            r = int(b_scaled.shape[1])
+            row_start = slot_idx * branch_out
+            b_merged[row_start : row_start + branch_out, col : col + r] = b_scaled
+            col += r
+
+        merged_items.append(
+            (
+                group_first_idx[prefix],
+                LoraPatch(
+                    target_key=qkv_key,
+                    lora_a=a_merged,
+                    lora_b=b_merged,
+                    alpha_scale=1.0,
+                ),
+            )
+        )
+
+    merged_items.sort(key=lambda pair: pair[0])
+    return [patch for _, patch in merged_items]
+
+
 def resolve_base_views(
     patches: Sequence[AdapterPatch],
     base_views: Sequence[PreparedWeightViewSpec | Mapping[str, Any]],
@@ -519,6 +681,7 @@ def resolve_base_views(
     key_normalizer: Callable[[str], str] | None = None,
 ) -> list[MatchedPatch]:
     """Bind every adapter patch to a unique dense or paired MXFP8 base weight in `PreparedWeightCatalog`."""
+    patches = merge_split_qkv_lora_patches(patches, base_views, key_normalizer=key_normalizer)
     alloc_by_name = {str(a["name"]): a for a in base_allocations}
     normalized_views = [_as_view_dict(view) for view in base_views]
 
@@ -1079,9 +1242,11 @@ def resolve_recipe_key_normalizer(
     """Resolve a diffusion-recipe adapter key normalizer matching the base core metadata."""
     from hyperflare_diffusion_recipes.recipes import recipes
     from hyperflare_diffusion_recipes.recipes.krea2.recipe import normalize_krea2_adapter_key
+    from hyperflare_diffusion_recipes.recipes.moss_image.recipe import normalize_moss_image_adapter_key
 
     normalizers: Mapping[str, Callable[[str], str]] = {
         "krea2": normalize_krea2_adapter_key,
+        "moss_image": normalize_moss_image_adapter_key,
     }
     recipe_name = str(preparation.get("recipe", "")) if isinstance(preparation, Mapping) else ""
     if recipe_name and recipe_name in normalizers:

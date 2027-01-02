@@ -74,7 +74,7 @@ def flow_match_shifted_sigmas(
         if mu is None:
             raise ValueError("mu is required when use_dynamic_shifting is True")
         exp_mu = torch.exp(torch.tensor(float(mu), dtype=torch.float64))
-        shifted = exp_mu / (exp_mu + (1.0 / raw - 1.0))
+        shifted = (exp_mu / (exp_mu + (1.0 / raw - 1.0))).to(torch.float32)
     else:
         if shift <= 0:
             raise ValueError(f"shift must be positive, got {shift}")

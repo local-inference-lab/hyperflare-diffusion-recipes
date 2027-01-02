@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
+from types import SimpleNamespace
 
 from diffusers import AutoencoderKL
 from diffusers.models.autoencoders.autoencoder_kl_minimax_h3_image import AutoencoderKLMiniMaxH3Image
@@ -14,16 +16,22 @@ from diffusers.models.transformers.transformer_z_image import ZImageTransformer2
 from google.protobuf import json_format
 from ignition.planning import Gpu, fit, plan
 from ignition.preparation import runtime_core_pb2 as pb
-from ignition.preparation.execution import OutputReadback
+from ignition.preparation.execution import GraphSignature, OutputReadback
 from ignition.preparation.frontend import PromptEncoder
 import pytest
 import torch
 from transformers import Qwen3Config, Qwen3Model, Qwen3VLConfig, Qwen3VLForConditionalGeneration
 
+from hyperflare_diffusion_recipes.components import preparation as preparation_mod
 from hyperflare_diffusion_recipes.components.preparation import (
     COMPLETION_RECORD_FIELDS,
     STATUS_FINISHED,
     STATUS_RUNNING,
+    DiffusionResolutionSpec,
+    capture_prepared_graphs,
+    diffusion_capture_sort_key,
+    discover_component_shards,
+    prepare_diffusion_model,
 )
 from hyperflare_diffusion_recipes.parameters import DiffusionResolutionsParameters
 from hyperflare_diffusion_recipes.recipes import resolve
@@ -201,6 +209,284 @@ def test_diffusion_recipes_plan_with_zero_kv_and_no_sampling_defaults():
     mm_fitted = fit(minimax.recipe, minimax.checkpoint, gpus)
     assert mm_fitted.fits
     assert (mm_fitted.pages, mm_fitted.snapshots) == (0, 0)
+
+
+def test_discover_component_shards_prefers_canonical_single_file_over_variants(tmp_path):
+    """Verify canonical single-file safetensors take precedence over variant files in the same directory."""
+    diff_dir = tmp_path / "transformer"
+    diff_dir.mkdir()
+    canonical_diff = diff_dir / "diffusion_pytorch_model.safetensors"
+    variant_diff = diff_dir / "diffusion_pytorch_model.fp16.safetensors"
+    canonical_diff.write_bytes(b"")
+    variant_diff.write_bytes(b"")
+    assert discover_component_shards(
+        diff_dir, index_names=("diffusion_pytorch_model.safetensors.index.json",)
+    ) == [canonical_diff]
+
+    model_dir = tmp_path / "text_encoder"
+    model_dir.mkdir()
+    canonical_model = model_dir / "model.safetensors"
+    variant_model = model_dir / "model.fp16.safetensors"
+    canonical_model.write_bytes(b"")
+    variant_model.write_bytes(b"")
+    assert discover_component_shards(model_dir, index_names=("model.safetensors.index.json",)) == [canonical_model]
+
+    fallback_dir = tmp_path / "custom"
+    fallback_dir.mkdir()
+    shard_b = fallback_dir / "weights-00002.safetensors"
+    shard_a = fallback_dir / "weights-00001.safetensors"
+    shard_b.write_bytes(b"")
+    shard_a.write_bytes(b"")
+    assert discover_component_shards(fallback_dir, index_names=("model.safetensors.index.json",)) == [
+        shard_a,
+        shard_b,
+    ]
+
+
+def test_diffusion_capture_sort_key_orders_largest_first():
+    """Verify `diffusion_capture_sort_key` orders denoise, vision, decode, then encode largest-first."""
+    signatures = {
+        "encode_small": GraphSignature(kind="diffusion_encode", batch_capacity=1, token_capacity=512),
+        "encode_large": GraphSignature(kind="diffusion_encode", batch_capacity=1, token_capacity=1152),
+        "vision_small": GraphSignature(kind="vision", batch_capacity=1, token_capacity=1024),
+        "vision_large": GraphSignature(kind="vision", batch_capacity=1, token_capacity=2304),
+        "denoise_small": GraphSignature(kind="diffusion_denoise", batch_capacity=1, token_capacity=1024),
+        "denoise_large": GraphSignature(kind="diffusion_denoise", batch_capacity=1, token_capacity=4096),
+        "decode_small": GraphSignature(
+            kind="diffusion_decode",
+            batch_capacity=1,
+            token_capacity=1024,
+            output_bindings=(OutputReadback(buffer_name="rgb_output_512x512", rank_zero_only=True),),
+        ),
+        "decode_large": GraphSignature(
+            kind="diffusion_decode",
+            batch_capacity=1,
+            token_capacity=4096,
+            output_bindings=(OutputReadback(buffer_name="rgb_output_1024x1024", rank_zero_only=True),),
+        ),
+    }
+    decode_resolutions = {
+        "decode_small": DiffusionResolutionSpec(width=512, height=512, patch_tokens=1024),
+        "decode_large": DiffusionResolutionSpec(width=1024, height=1024, patch_tokens=4096),
+    }
+    ordered = sorted(
+        signatures,
+        key=lambda name: diffusion_capture_sort_key(name, signatures, decode_resolutions),
+    )
+    assert ordered == [
+        "denoise_large",
+        "denoise_small",
+        "vision_large",
+        "vision_small",
+        "decode_large",
+        "decode_small",
+        "encode_large",
+        "encode_small",
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required for graph capture pipeline test")
+def test_prepare_diffusion_model_seeds_arena_text_length_before_denoise_capture():
+    """Verify `_seed_graph` seeds `arena.slot_view(1, 'text_length') > 0` before `diffusion_denoise` capture."""
+
+    class _Encode(torch.nn.Module):
+        def forward(self, token_ids: torch.Tensor, text_length: torch.Tensor) -> torch.Tensor:
+            return torch.zeros((1, token_ids.shape[1], 8), dtype=torch.bfloat16, device=token_ids.device)
+
+    class _SpyDenoise(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("observed_text_length", torch.zeros((1,), dtype=torch.int32), persistent=False)
+
+        def forward(
+            self,
+            latents: torch.Tensor,
+            prompt_embeds: torch.Tensor,
+            step_index: torch.Tensor,
+            *,
+            text_length: torch.Tensor,
+            image_width: torch.Tensor,
+            image_height: torch.Tensor,
+        ) -> torch.Tensor:
+            self.observed_text_length.copy_(text_length)
+            return latents
+
+    class _Decode(torch.nn.Module):
+        def forward(self, latents: torch.Tensor) -> torch.Tensor:
+            return torch.zeros((1, 16, 16, 3), dtype=torch.uint8, device=latents.device)
+
+    spy = _SpyDenoise()
+    prepared = prepare_diffusion_model(
+        model_id="test/seed-text-length",
+        served_model_name="seed-text-length",
+        input_vocabulary=32,
+        max_active=2,
+        max_text_tokens=16,
+        text_embed_dim=8,
+        patch_dim=4,
+        resolutions=(DiffusionResolutionSpec(width=16, height=16, patch_tokens=4),),
+        default_steps=2,
+        min_steps=1,
+        max_steps=2,
+        encode_module=_Encode(),
+        denoise_builder=lambda _p, _dims: spy,
+        decode_builder=lambda _spec: _Decode(),
+        frontend={"prompt_encoder": int(PromptEncoder.PROMPT_RAW_TEXT), "eos_token_ids": []},
+        assets={},
+        text_buckets=(4, 16),
+    )
+    try:
+        assert int(spy.observed_text_length.item()) == 4
+    finally:
+        prepared.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required for graph capture pipeline test")
+def test_capture_prepared_graphs_runs_seed_on_capture_stream(monkeypatch):
+    """Verify `capture_prepared_graphs` seeds on the capture stream and empties cache before capture."""
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    default_stream = torch.cuda.default_stream(device)
+    seen_streams: dict[str, int] = {}
+    events: list[str] = []
+    buf = torch.zeros((4,), dtype=torch.float32, device=device)
+
+    orig_empty_cache = torch.cuda.empty_cache
+
+    def _spy_empty_cache() -> None:
+        events.append("empty_cache")
+        orig_empty_cache()
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", _spy_empty_cache)
+
+    class _AddOne(torch.nn.Module):
+        def forward(self) -> None:
+            seen_streams["forward"] = torch.cuda.current_stream(device).cuda_stream
+            events.append("forward")
+            buf.add_(1.0)
+
+    def _seed(_name: str) -> None:
+        seen_streams["seed"] = torch.cuda.current_stream(device).cuda_stream
+        events.append("seed")
+        buf.zero_()
+
+    graphs, stream, _pool = capture_prepared_graphs(
+        [("unit", _AddOne())],
+        seed_for_graph=_seed,
+        torch_device=device,
+    )
+    assert seen_streams["seed"] == stream.cuda_stream
+    assert seen_streams["forward"] == stream.cuda_stream
+    assert seen_streams["seed"] != default_stream.cuda_stream
+    assert events[:5] == ["seed", "forward", "forward", "empty_cache", "seed"]
+    assert events[-1] == "forward"
+    graphs["unit"].replay()
+    torch.cuda.synchronize(device)
+    assert float(buf[0].item()) == 1.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required for graph capture pipeline test")
+def test_capture_prepared_graphs_isolates_all_transient_warmups_before_capture(monkeypatch):
+    """Verify every stage completes `core_storage.transient()` warmup and cache release before any capture starts."""
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    events: list[str] = []
+    stage_bufs = {
+        "stage_a": torch.zeros((4,), dtype=torch.float32, device=device),
+        "stage_b": torch.zeros((4,), dtype=torch.float32, device=device),
+    }
+
+    orig_empty_cache = torch.cuda.empty_cache
+    orig_cuda_graph = torch.cuda.graph
+
+    def _spy_empty_cache() -> None:
+        events.append("empty_cache")
+        orig_empty_cache()
+
+    @contextmanager
+    def _spy_cuda_graph(*args, **kwargs):
+        events.append("capture_enter")
+        with orig_cuda_graph(*args, **kwargs):
+            yield
+        events.append("capture_exit")
+
+    class _CoreStorageStub:
+        def __init__(self) -> None:
+            self.graph_pool = SimpleNamespace(id=torch.cuda.graph_pool_handle())
+
+        @contextmanager
+        def transient(self):
+            events.append("transient_enter")
+            try:
+                yield
+            finally:
+                events.append("transient_exit")
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", _spy_empty_cache)
+    monkeypatch.setattr(torch.cuda, "graph", _spy_cuda_graph)
+    monkeypatch.setattr(
+        preparation_mod,
+        "record_export_graph",
+        lambda graph, _cs, **_kwargs: (events.append("record_export_graph"), graph)[1],
+    )
+
+    class _StageAdd(torch.nn.Module):
+        def __init__(self, name: str, delta: float) -> None:
+            super().__init__()
+            self.name = name
+            self.delta = delta
+
+        def forward(self) -> None:
+            events.append(f"forward:{self.name}")
+            stage_bufs[self.name].add_(self.delta)
+
+    def _seed(name: str) -> None:
+        events.append(f"seed:{name}")
+        stage_bufs[name].zero_()
+
+    storage_stub = _CoreStorageStub()
+    graphs, _stream, _pool = capture_prepared_graphs(
+        [("stage_a", _StageAdd("stage_a", 1.0)), ("stage_b", _StageAdd("stage_b", 2.0))],
+        seed_for_graph=_seed,
+        torch_device=device,
+        core_storage=storage_stub,
+    )
+    assert list(graphs) == ["stage_a", "stage_b"]
+    first_capture_idx = events.index("capture_enter")
+    assert events[:first_capture_idx] == [
+        "transient_enter",
+        "seed:stage_a",
+        "forward:stage_a",
+        "forward:stage_a",
+        "transient_exit",
+        "empty_cache",
+        "transient_enter",
+        "seed:stage_b",
+        "forward:stage_b",
+        "forward:stage_b",
+        "transient_exit",
+        "empty_cache",
+        "seed:stage_a",
+    ]
+    capture_events = [event for event in events[first_capture_idx:] if event != "empty_cache"]
+    assert capture_events == [
+        "capture_enter",
+        "forward:stage_a",
+        "capture_exit",
+        "record_export_graph",
+        "seed:stage_b",
+        "capture_enter",
+        "forward:stage_b",
+        "capture_exit",
+        "record_export_graph",
+    ]
+    assert "transient_enter" not in events[first_capture_idx:]
+    assert "transient_exit" not in events[first_capture_idx:]
+    graphs["stage_a"].replay()
+    graphs["stage_b"].replay()
+    torch.cuda.synchronize(device)
+    assert float(stage_bufs["stage_a"][0].item()) == 1.0
+    assert float(stage_bufs["stage_b"][0].item()) == 2.0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required for graph capture pipeline test")

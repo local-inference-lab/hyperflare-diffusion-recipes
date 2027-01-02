@@ -12,10 +12,13 @@ Flare's native two-frame execution ABI (`PreparedExecution` / `PreparedModel`),
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
+import gc
 import hashlib
 import inspect
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +36,7 @@ from ignition.preparation.frontend import (
     verified_text_asset,
 )
 from ignition.preparation.model import PreparedModel
+from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.runtime_core import (
     CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
     capture_graph,
@@ -56,7 +60,7 @@ STATUS_RUNNING = 1
 STATUS_FINISHED = 2
 STATUS_ERROR = 3
 
-_ENCODE_INPUTS: tuple[str, ...] = (
+DIFFUSION_ENCODE_INPUTS: tuple[str, ...] = (
     "request_state_rows",
     "row_slot_ids",
     "row_generations",
@@ -68,7 +72,7 @@ _ENCODE_INPUTS: tuple[str, ...] = (
     "token_ids",
     "query_lengths",
 )
-_DENOISE_INPUTS: tuple[str, ...] = (
+DIFFUSION_DENOISE_INPUTS: tuple[str, ...] = (
     "request_state_rows",
     "row_slot_ids",
     "row_generations",
@@ -79,7 +83,7 @@ _DENOISE_INPUTS: tuple[str, ...] = (
     "diffusion_step_count",
     "diffusion_step_index",
 )
-_DECODE_INPUTS: tuple[str, ...] = (
+DIFFUSION_DECODE_INPUTS: tuple[str, ...] = (
     "request_state_rows",
     "row_slot_ids",
     "row_generations",
@@ -217,11 +221,11 @@ class DiffusionExecutionBuffers:
         result.update(self.rgb_outputs)
         return result
 
-    def zero_ranges(self) -> tuple[tuple[int, int], ...]:
-        """Return disposable / zero-initialized storage spans omitted from core weight snapshots."""
+    def zero_tensors(self) -> tuple[torch.Tensor, ...]:
+        """Return disposable / zero-initialized tensors omitted from core weight snapshots."""
         # `state_pool` is dynamic STATE_ROWS storage owned by CoreStorage; inputs,
         # completion_records, and rgb_output buffers are zero-initialized at startup.
-        zero_tensors = [
+        return (
             self.frame_index,
             self.submission_sequence,
             self.completion_records,
@@ -237,8 +241,11 @@ class DiffusionExecutionBuffers:
             self.token_ids,
             self.query_lengths,
             *self.rgb_outputs.values(),
-        ]
-        return storage_ranges(zero_tensors)
+        )
+
+    def zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        """Return disposable / zero-initialized storage spans omitted from core weight snapshots."""
+        return storage_ranges(list(self.zero_tensors()))
 
 
 def register_numeric_buffers(
@@ -492,6 +499,20 @@ class _DenoiseGraphForward(nn.Module):
         self.max_text_tokens = max_text_tokens
         self.text_embed_dim = text_embed_dim
         self.prompt_shape = buffers.arena.layout.region("prompt_embeds").shape
+        region_names = {r.name for r in buffers.arena.layout.regions}
+        self._has_ref_region = "ref_latents" in region_names
+        if self._has_ref_region:
+            missing_ref = {"ref_grid", "has_ref_image"} - region_names
+            if missing_ref:
+                raise ValueError(
+                    f"DiffusionStateLayout with 'ref_latents' also requires {sorted(missing_ref)}"
+                )
+            ref_region = buffers.arena.layout.region("ref_latents")
+            self.ref_shape = ref_region.shape
+            self.ref_dtype = ref_region.dtype
+        else:
+            self.ref_shape = ()
+            self.ref_dtype = prompt_dtype
         self.prompt_dtype = prompt_dtype
         den_params = inspect.signature(denoiser.forward).parameters
         self._accepts_seed = "seed" in den_params or any(
@@ -531,6 +552,16 @@ class _DenoiseGraphForward(nn.Module):
             "image_width": self.exec_buffers.image_width[:1],
             "image_height": self.exec_buffers.image_height[:1],
         }
+        if self._has_ref_region:
+            ref_latents = torch.empty((1, *self.ref_shape), dtype=self.ref_dtype, device=device)
+            ref_grid = torch.empty((1, 2), dtype=torch.int32, device=device)
+            has_ref = torch.empty((1, 1), dtype=torch.int32, device=device)
+            self.exec_buffers.arena.gather_region("ref_latents", safe_state_rows, ref_latents)
+            self.exec_buffers.arena.gather_region("ref_grid", safe_state_rows, ref_grid)
+            self.exec_buffers.arena.gather_region("has_ref_image", safe_state_rows, has_ref)
+            denoise_kwargs["ref_latents"] = ref_latents
+            denoise_kwargs["ref_grid"] = ref_grid.squeeze(0)
+            denoise_kwargs["has_ref"] = has_ref.reshape(1)
         if self._accepts_seed:
             denoise_kwargs["seed"] = seed
         if self._accepts_step_count:
@@ -663,7 +694,198 @@ def _snapshot_identity(model_id: str, resolutions: Sequence[DiffusionResolutionS
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _seed_buffers_for_capture(
+def drop_file_page_cache(path: Path) -> None:
+    """Advise the OS to release read-once shard pages on unified-memory hosts."""
+    if not hasattr(os, "posix_fadvise"):
+        return
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def discover_component_shards(component_dir: Path, *, index_names: tuple[str, ...]) -> list[Path]:
+    """Resolve ordered safetensors shard paths in a Diffusers or Transformers component directory."""
+    for index_name in index_names:
+        index_path = component_dir / index_name
+        if index_path.is_file():
+            weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
+            shard_names = sorted(set(weight_map.values()))
+            if not shard_names:
+                raise FileNotFoundError(f"safetensors index {index_path} lists no weight shards")
+            shards = [component_dir / name for name in shard_names]
+            missing = [str(p) for p in shards if not p.is_file()]
+            if missing:
+                raise FileNotFoundError(f"missing safetensors shard(s) in {component_dir}: {missing}")
+            return shards
+
+    for single_name in ("diffusion_pytorch_model.safetensors", "model.safetensors"):
+        single_file = component_dir / single_name
+        if single_file.is_file():
+            return [single_file]
+
+    discovered = sorted(component_dir.glob("*.safetensors"))
+    if not discovered:
+        raise FileNotFoundError(f"no .safetensors files found in {component_dir}")
+    return discovered
+
+
+def materialize_tensor(
+    cpu_tensor: torch.Tensor,
+    *,
+    device: torch.device,
+    dtype: torch.dtype | None = None,
+    core_storage: Any = None,
+) -> torch.Tensor:
+    """Copy a tensor onto `device`, allocating inside `core_storage` persistent arenas when exporting."""
+    target_dtype = cpu_tensor.dtype if dtype is None else dtype
+    src = cpu_tensor.detach().to(dtype=target_dtype).contiguous()
+    if core_storage is not None and device.type == "cuda":
+        dst = persistent_empty(src.shape, target_dtype, device)
+        dst.copy_(src)
+        return dst
+    return src.to(device=device)
+
+
+def _normalize_device(device: torch.device | str) -> torch.device:
+    target = torch.device(device)
+    if target.type == "cuda" and target.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return target
+
+
+def _tensor_in_persistent_storage(tensor: torch.Tensor, core_storage: Any) -> bool:
+    """Return True when `tensor` already resides inside `core_storage.persistent_regions`."""
+    if core_storage is None or tensor.numel() == 0:
+        return False
+    addr = int(tensor.data_ptr())
+    return any(r.address <= addr < r.address + r.nbytes for r in getattr(core_storage, "persistent_regions", ()))
+
+
+def move_module_persistent(
+    module: nn.Module,
+    *,
+    device: torch.device | str,
+    core_storage: Any = None,
+) -> None:
+    """Materialize every non-meta parameter and buffer onto `device` without duplicating persistent tensors."""
+    target_device = _normalize_device(device)
+    memo: dict[int, torch.Tensor] = {}
+    for sub in module.modules():
+        for store, is_param in ((sub._parameters, True), (sub._buffers, False)):
+            for name, tensor in list(store.items()):
+                if tensor is None or tensor.is_meta:
+                    continue
+                if tensor.device == target_device and (
+                    core_storage is None or _tensor_in_persistent_storage(tensor, core_storage)
+                ):
+                    continue
+                key = id(tensor)
+                dst = memo.get(key)
+                if dst is None:
+                    raw = materialize_tensor(
+                        tensor.data, device=target_device, dtype=tensor.dtype, core_storage=core_storage
+                    )
+                    dst = nn.Parameter(raw, requires_grad=False) if is_param else raw
+                    memo[key] = dst
+                store[name] = dst
+
+
+def qwen_image_frontend_contract(*, image_token_id: int) -> dict[str, Any]:
+    """Build the pure-diffusion `FrontendContract` enabling Helios `Qwen` image preparation."""
+    return dict(
+        tools=None,
+        reasoning=None,
+        image_preparation=pb.QWEN_IMAGE_PREPARATION,
+        image_layout=pb.QWEN_IMAGE_LAYOUT,
+        position_dimensions=3,
+        rejected_tokens=[],
+        assistant_marker="",
+        message_end_markers=[],
+        prefix_boundary=None,
+        image_tokens=dict(feature_token=int(image_token_id), span=None),
+    )
+
+
+def diffusion_capture_sort_key(
+    graph_name: str,
+    signatures: Mapping[str, GraphSignature],
+    decode_resolutions: Mapping[str, DiffusionResolutionSpec],
+) -> tuple[int, int, int]:
+    """Order graphs largest-first (`denoise`, `vision`, `decode`, `encode`) to reduce CUDA pool fragmentation."""
+    graph_sig = signatures[graph_name]
+    if graph_sig.kind == "diffusion_denoise":
+        return (0, -graph_sig.token_capacity, 0)
+    if graph_sig.kind == "vision":
+        return (1, -graph_sig.token_capacity, 0)
+    if graph_sig.kind == "diffusion_decode":
+        res = decode_resolutions[graph_name]
+        return (2, -(res.width * res.height), -graph_sig.token_capacity)
+    return (3, -graph_sig.token_capacity, 0)
+
+
+def capture_prepared_graphs(
+    ordered_forwards: Sequence[tuple[str, nn.Module]],
+    *,
+    seed_for_graph: Callable[[str], None],
+    torch_device: torch.device,
+    core_storage: Any = None,
+    retain_graphs: bool = False,
+) -> tuple[dict[str, torch.cuda.CUDAGraph], torch.cuda.Stream, Any]:
+    """Warm up and capture each prepared stage callable into a shared CUDA graph pool."""
+    stream = torch.cuda.Stream(device=torch_device)
+    graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
+    graphs: dict[str, torch.cuda.CUDAGraph] = {}
+
+    with torch.no_grad(), torch.cuda.device(torch_device):
+        for name, forward_mod in ordered_forwards:
+            warmup_ctx = (
+                core_storage.transient()
+                if (core_storage is not None and hasattr(core_storage, "transient"))
+                else nullcontext()
+            )
+            with warmup_ctx:
+                with torch.cuda.stream(stream):
+                    seed_for_graph(name)
+                    forward_mod()
+                    forward_mod()
+                stream.synchronize()
+            torch.cuda.empty_cache()
+
+        for name, forward_mod in ordered_forwards:
+            with torch.cuda.stream(stream):
+                seed_for_graph(name)
+            stream.synchronize()
+
+            graph = capture_graph(retain_graphs=retain_graphs)
+            with torch.cuda.graph(graph, pool=graph_pool, stream=stream):
+                forward_mod()
+
+            if core_storage is not None:
+                has_metadata = getattr(graph, "_flare_graph_metadata", None) is not None
+                inst_flags = (
+                    None
+                    if (has_metadata or not retain_graphs)
+                    else CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+                )
+                graph = record_export_graph(
+                    graph,
+                    core_storage,
+                    owners=(forward_mod,),
+                    instantiation_flags=inst_flags,
+                )
+            elif retain_graphs:
+                instantiate_graph(graph)
+            graphs[name] = graph
+
+    return graphs, stream, graph_pool
+
+
+def seed_buffers_for_capture(
     buffers: DiffusionExecutionBuffers,
     *,
     resolution: DiffusionResolutionSpec,
@@ -688,6 +910,31 @@ def _seed_buffers_for_capture(
     buffers.diffusion_step_index.fill_(0)
     buffers.token_ids.fill_(1)
     buffers.query_lengths.fill_(min(8, token_capacity))
+
+
+def seed_diffusion_graph_buffers(
+    buffers: DiffusionExecutionBuffers,
+    *,
+    graph_name: str,
+    signature: GraphSignature,
+    resolutions: Sequence[DiffusionResolutionSpec],
+    resolutions_by_patches: Mapping[int, Sequence[DiffusionResolutionSpec]],
+    decode_resolutions: Mapping[str, DiffusionResolutionSpec],
+    text_buckets: Sequence[int],
+    steps: int,
+) -> int:
+    """Select the sample resolution and token capacity for a diffusion graph and seed capture buffers."""
+    if signature.kind == "diffusion_decode":
+        sample_res = decode_resolutions[graph_name]
+        sample_tok = text_buckets[0]
+    elif signature.kind == "diffusion_denoise":
+        sample_res = resolutions_by_patches[signature.token_capacity][0]
+        sample_tok = text_buckets[0]
+    else:
+        sample_res = resolutions[0]
+        sample_tok = signature.token_capacity
+    seed_buffers_for_capture(buffers, resolution=sample_res, token_capacity=sample_tok, steps=steps)
+    return sample_tok
 
 
 def prepare_diffusion_model(
@@ -793,7 +1040,7 @@ def prepare_diffusion_model(
             kind="diffusion_encode",
             batch_capacity=1,
             token_capacity=bucket,
-            inputs=_ENCODE_INPUTS,
+            inputs=DIFFUSION_ENCODE_INPUTS,
         )
 
     for patch_tokens, group in resolutions_by_patches.items():
@@ -811,7 +1058,7 @@ def prepare_diffusion_model(
             kind="diffusion_denoise",
             batch_capacity=1,
             token_capacity=patch_tokens,
-            inputs=_DENOISE_INPUTS,
+            inputs=DIFFUSION_DENOISE_INPUTS,
         )
 
     decode_resolutions: dict[str, DiffusionResolutionSpec] = {}
@@ -829,7 +1076,7 @@ def prepare_diffusion_model(
             kind="diffusion_decode",
             batch_capacity=1,
             token_capacity=spec.patch_tokens,
-            inputs=_DECODE_INPUTS,
+            inputs=DIFFUSION_DECODE_INPUTS,
             output_bindings=(OutputReadback(buffer_name=spec.output_buffer_name, rank_zero_only=True),),
         )
         graph_outputs[name] = [
@@ -851,53 +1098,34 @@ def prepare_diffusion_model(
         core_storage=core_storage,
     )
 
-    stream = torch.cuda.Stream(device=torch_device)
-    graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
-    graphs: dict[str, torch.cuda.CUDAGraph] = {}
+    def _seed_graph(name: str) -> None:
+        sample_tok = seed_diffusion_graph_buffers(
+            buffers,
+            graph_name=name,
+            signature=signatures[name],
+            resolutions=resolutions,
+            resolutions_by_patches=resolutions_by_patches,
+            decode_resolutions=decode_resolutions,
+            text_buckets=resolved_buckets,
+            steps=default_steps,
+        )
+        buffers.arena.slot_view(1, "text_length").fill_(min(8, sample_tok))
 
+    ordered_forwards = sorted(
+        forwards.items(),
+        key=lambda item: diffusion_capture_sort_key(item[0], signatures, decode_resolutions),
+    )
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    graphs, stream, graph_pool = capture_prepared_graphs(
+        ordered_forwards,
+        seed_for_graph=_seed_graph,
+        torch_device=torch_device,
+        core_storage=core_storage,
+        retain_graphs=retain_graphs,
+    )
     with torch.no_grad(), torch.cuda.device(torch_device):
-        for name, forward_mod in forwards.items():
-            sig = signatures[name]
-            if sig.kind == "diffusion_decode":
-                sample_res = decode_resolutions[name]
-                sample_tok = resolved_buckets[0]
-            elif sig.kind == "diffusion_denoise":
-                sample_res = resolutions_by_patches[sig.token_capacity][0]
-                sample_tok = resolved_buckets[0]
-            else:
-                sample_res = resolutions[0]
-                sample_tok = sig.token_capacity
-
-            _seed_buffers_for_capture(
-                buffers, resolution=sample_res, token_capacity=sample_tok, steps=default_steps
-            )
-            # Warm up on capture stream so cuBLAS/allocator caches settle before capture.
-            with torch.cuda.stream(stream):
-                forward_mod()
-                forward_mod()
-            stream.synchronize()
-
-            graph = capture_graph(retain_graphs=retain_graphs)
-            with torch.cuda.graph(graph, pool=graph_pool, stream=stream):
-                forward_mod()
-
-            if core_storage is not None:
-                has_metadata = getattr(graph, "_flare_graph_metadata", None) is not None
-                inst_flags = (
-                    None
-                    if (has_metadata or not retain_graphs)
-                    else CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
-                )
-                graph = record_export_graph(
-                    graph,
-                    core_storage,
-                    owners=(forward_mod,),
-                    instantiation_flags=inst_flags,
-                )
-            elif retain_graphs:
-                instantiate_graph(graph)
-            graphs[name] = graph
-
         # Reset mutable buffers to clean zero state after capture warmups.
         buffers.arena.backing.zero_()
         buffers.completion_records.zero_()

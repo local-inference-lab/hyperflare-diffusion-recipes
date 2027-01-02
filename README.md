@@ -13,9 +13,12 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
 | `acestep-v15-xl-turbo` | `ACE-Music/acestep-v15-xl-turbo-diffusers` | Text (+ optional lyrics) → 48 kHz stereo audio (`/v1/audio/speech`, BF16/MXFP8) | 1 | 8 (1–32) |
 | `cosmos3-super` | `nvidia/Cosmos3-Super` | Text + image → text + image (omni, MXFP8/BF16, CFG) | 1 | 35 (1–50) |
 | `cosmos3-super-t2i-4step` | `nvidia/Cosmos3-Super-Text2Image-4Step` | Text → text + image (omni, MXFP8/BF16) | 1 | 4 (fixed) |
+| `flux2-klein-4b` | `black-forest-labs/FLUX.2-klein-4B` | Text + image → image (unified T2I + 1-image edit, BF16; `--language-model-only` for T2I-only) | 1 | 4 (1–50 at export; fixed per core) |
 | `krea-2-turbo` | `krea/Krea-2-Turbo` | Text → image (BF16/MXFP8, distilled) | 1 | 8 (1–50) |
 | `ltx-2.5` | `Lightricks/LTX-2.5-Diffusers` | Text + image → video + audio (distilled, BF16/MXFP8/NVFP4) | 1 | 8 (fixed) |
 | `minimax-h3` | `MiniMaxAI/MiniMax-H3` | Text (+ optional first frame) → video + 32 kHz stereo audio (`/v1/videos`, MXFP8/BF16, `--attention {skip-sparse,trtllm,sa3}`) | 1 | 50 (1–60) |
+| `moss-image-sft` | `OpenMOSS-Team/MOSS-Image-SFT` | Text + image → image (unified T2I + 1-image edit, BF16; `--language-model-only` for T2I-only, baked `--negative-prompt`) | 1 | 28 (1–64) |
+| `moss-image-base` | `OpenMOSS-Team/MOSS-Image-Base` | Text + image → image (unified T2I + 1-image edit, BF16; `--language-model-only` for T2I-only, baked `--negative-prompt`) | 1 | 28 (1–64) |
 | `qwen-image-2.1-turbo` | `Qwen/Qwen-Image-2.1-Turbo` | Text → image | 1 | 8 (1–64) |
 | `qwen-image-2.1` | `Qwen/Qwen-Image-2.1` | Text → image | 1 | 8 (1–64) |
 | `qwen-image-edit-2509` | `Qwen/Qwen-Image-Edit-2509` | Text + image → image (1–3 input images per edit, BF16/MXFP8/NVFP4, CFG) | 1 | 28 (1–64) |
@@ -29,7 +32,7 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
   `ignition.cli.main`.
 - `hyperflare_diffusion_recipes/components/` — reusable CUDA-graph-safe
   preparation components (`adapter`, `flow_matching`, `nv12`, `philox`,
-  `preparation`, `state_layout`, `mxfp8`, `nvfp4`, `omni_text`,
+  `preparation`, `qwen_vision`, `state_layout`, `mxfp8`, `nvfp4`, `omni_text`,
   `cosmos3_vision`).
 - `hyperflare_diffusion_recipes/parameters.py`,
   `hyperflare_diffusion_recipes/cli.py` — offline-importable resolution and

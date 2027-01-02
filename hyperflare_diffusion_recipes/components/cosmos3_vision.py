@@ -31,7 +31,6 @@ from typing import Any
 
 from ignition.components.vision_delivery import PreparedFeaturePublication
 from ignition.preparation.frontend import ImageProcessorSpec
-from ignition.preparation.persistent import persistent_empty
 from safetensors import safe_open
 import torch
 import torch.nn as nn
@@ -41,6 +40,9 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
     Qwen3VLVisionModel,
     apply_rotary_pos_emb_vision,
 )
+
+from hyperflare_diffusion_recipes.components.preparation import materialize_tensor
+from hyperflare_diffusion_recipes.components.qwen_vision import QwenVisionInputs
 
 COSMOS3_VISION_PATCH_CAPACITIES: tuple[int, ...] = (256, 1024, 4096, 16384)
 COSMOS3_VISION_FEATURES_PER_REQUEST = 4096
@@ -110,56 +112,7 @@ class Cosmos3VisionMetadata:
     num_patches: torch.Tensor
 
 
-@dataclass(frozen=True)
-class Cosmos3VisionInputs:
-    """Device upload buffers matching Helios's `ImageLayoutKind::Qwen` vision contract."""
-
-    vision_pixel_values: torch.Tensor
-    vision_interpolation_indices: torch.Tensor
-    vision_interpolation_weights: torch.Tensor
-    vision_position_ids: torch.Tensor
-    vision_cu_seqlens: torch.Tensor
-    vision_num_patches: torch.Tensor
-    vision_slot: torch.Tensor
-    vision_generation: torch.Tensor
-    vision_feature_offset: torch.Tensor
-
-    @classmethod
-    def allocate(
-        cls,
-        device: torch.device | str,
-        *,
-        max_patches: int = COSMOS3_VISION_PATCH_CAPACITIES[-1],
-        pixel_width: int = COSMOS3_VISION_PIXEL_WIDTH,
-    ) -> Cosmos3VisionInputs:
-        if max_patches <= 0 or max_patches % COSMOS3_VISION_PATCHES_PER_FEATURE != 0:
-            raise ValueError(
-                f"max_patches must be a positive multiple of {COSMOS3_VISION_PATCHES_PER_FEATURE}, got {max_patches}"
-            )
-        if pixel_width <= 0:
-            raise ValueError(f"pixel_width must be positive, got {pixel_width}")
-
-        def zeros(shape: tuple[int, ...] | int, dtype: torch.dtype) -> torch.Tensor:
-            return torch.zeros(shape, dtype=dtype, device=device)
-
-        return cls(
-            vision_pixel_values=zeros((max_patches, pixel_width), torch.float32),
-            vision_interpolation_indices=zeros((max_patches, 4), torch.int64),
-            vision_interpolation_weights=zeros((max_patches, 4), torch.float32),
-            vision_position_ids=zeros((max_patches, 2), torch.int64),
-            vision_cu_seqlens=zeros(2, torch.int32),
-            vision_num_patches=zeros(1, torch.int32),
-            vision_slot=torch.full((1,), -1, dtype=torch.int32, device=device),
-            vision_generation=zeros(1, torch.int64),
-            vision_feature_offset=zeros(1, torch.int32),
-        )
-
-    @property
-    def max_patches(self) -> int:
-        return int(self.vision_pixel_values.shape[0])
-
-    def buffers(self) -> dict[str, torch.Tensor]:
-        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+Cosmos3VisionInputs = QwenVisionInputs
 
 
 class Cosmos3VisionEncoder(nn.Module):
@@ -383,21 +336,6 @@ class PreparedCosmos3VisionGeneration:
         return output, errors
 
 
-def _materialize_vision_tensor(
-    cpu_tensor: torch.Tensor,
-    *,
-    device: torch.device,
-    dtype: torch.dtype,
-    core_storage: Any,
-) -> torch.Tensor:
-    src = cpu_tensor.detach().to(dtype=dtype).contiguous()
-    if core_storage is not None and device.type == "cuda":
-        dst = persistent_empty(src.shape, dtype, device)
-        dst.copy_(src)
-        return dst
-    return src.to(device=device)
-
-
 def load_cosmos3_vision_encoder(
     vision_dir: str | Path,
     *,
@@ -423,10 +361,10 @@ def load_cosmos3_vision_encoder(
         model = Qwen3VLVisionModel(vision_cfg)
 
     inv_freq_cpu, _ = model.rotary_pos_emb.compute_axial_rope_parameters(vision_cfg, device="cpu")
-    inv_freq = _materialize_vision_tensor(
+    inv_freq = materialize_tensor(
         inv_freq_cpu, device=torch_device, dtype=torch.float32, core_storage=core_storage
     )
-    orig_inv_freq = _materialize_vision_tensor(
+    orig_inv_freq = materialize_tensor(
         inv_freq_cpu.clone(), device=torch_device, dtype=torch.float32, core_storage=core_storage
     )
     model.rotary_pos_emb.register_buffer("inv_freq", inv_freq, persistent=False)
@@ -461,7 +399,7 @@ def load_cosmos3_vision_encoder(
                         f"shape mismatch for {raw_key!r}: checkpoint has {tuple(cpu_tensor.shape)}, "
                         f"model expects {tuple(existing.shape)}"
                     )
-                materialized = _materialize_vision_tensor(
+                materialized = materialize_tensor(
                     cpu_tensor,
                     device=torch_device,
                     dtype=dtype,
